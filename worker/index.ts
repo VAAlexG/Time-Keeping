@@ -76,6 +76,7 @@ import {
 } from './access';
 import { csrfToken, validCsrf } from './csrf';
 import type { Env } from './env';
+import { xpmReadRoutes } from './xpm-read-routes';
 import {
   billingReviewData,
   billingReviewPreview,
@@ -497,6 +498,8 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
       );
     await next();
   });
+
+  app.route('/api/xpm-read', xpmReadRoutes());
 
   app.get('/api/health', async (context) => {
     await context.env.DB.prepare('SELECT 1').first();

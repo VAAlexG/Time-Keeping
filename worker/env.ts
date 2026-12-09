@@ -22,6 +22,11 @@ export interface Env {
   XERO_REDIRECT_URI?: string;
   XERO_TOKEN_KEY?: string;
   XERO_REVIEWER_EMAILS?: string;
+  XPM_READ_ENABLED?: string;
+  XPM_READ_CLIENT_ID?: string;
+  XPM_READ_CLIENT_SECRET?: string;
+  XPM_READ_REDIRECT_URI?: string;
+  XPM_READ_TOKEN_KEY?: string;
   RUNNING_TIMER_ALERT_HOURS?: string;
   LONG_ENTRY_ALERT_HOURS?: string;
 }
