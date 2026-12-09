@@ -4,7 +4,7 @@ The secret-scanning job checks available Git history and the current tracked fil
 
 ## Run and preserve evidence
 
-Use Linux x64, Node.js 22.12.0 or later, Git, curl, and tar:
+Use Linux x64 with mounted procfs, Node.js 22.12.0 or later, Git, curl, and tar:
 
 ```bash
 node --test scripts/secret-scan.test.mjs
@@ -27,6 +27,12 @@ CI uses `actions/checkout` with `fetch-depth: 0`, which fetches all branch and t
 
 The second scan copies only Git-tracked working-tree files into an isolated temporary directory. It includes modified tracked contents and staged new files, records tracked deletions, and avoids following symlinks or pulling ignored local credentials into a public CI job. It rejects unsupported symlinks (including ancestor directories), submodules, unresolved index entries, and LFS pointers rather than silently declaring their payloads scanned. It checks the tracked snapshot, HEAD, refs, and reachable-commit digest again before completing.
 
+On the supported Linux runner, the repository root is opened one directory component at a time from `/`, with `O_DIRECTORY` and `O_NOFOLLOW`. Tracked paths and the suppression-file precheck use directory descriptors held open for the operation. The runner checks each opened leaf with `FileHandle.stat()` and reads through that same file handle. A pathname replaced by a symlink before opening is rejected; replacement after opening cannot redirect that descriptor to external content. Git listing, history-bundle creation, and live provenance checks use the same open repository root through the parent process's procfs descriptor path, which remains usable by child processes without inheriting the descriptor.
+
+The history scanner receives a separate private bare mirror restored from a Git bundle containing all available refs and explicit `HEAD`. The runner uses an empty Git template and verifies the mirror's HEAD, ref digest, and reachable-commit digest against the anchored source before scanning. This preserves detached HEAD and non-HEAD branch history while preventing Gitleaks from reopening an ignored or replaced `.gitleaksignore` in the working tree. Both the history mirror and tracked-file snapshot are removed after the run.
+
+This anchoring does not freeze files against in-place writes or replace the requirement for a stable checkout. The before/after snapshot and Git provenance checks remain required. Regression tests exercise leaf, ancestor, and repository-root replacement, symlinked root paths, suppression-file races, actual child Git listing, descriptor closure on success and rejection, and independent history preservation.
+
 New untracked files are outside this scope until added to Git. A local dirty-tree result is not evidence for a clean published commit; preserve its reviewed diff or rerun after committing. The runner does not inspect provider-managed Worker secrets, private runtime files, credentials in other repositories, unavailable/deleted remote refs, reflogs, or unreachable Git objects. Git history scanning operates on text patches, so historical binary/LFS/submodule payloads are not comprehensive content coverage.
 
 The pinned built-in Gitleaks rules and their false-positive filters apply. The runner supplies an explicit default-rules configuration, no baseline, no repository rule overrides, and disables inline allow comments. A nonempty repository `.gitleaksignore` fails for review because this Gitleaks release also auto-loads that file from its target directory. There is no blanket ignore added to obtain a passing result. Recursive decoding is limited to five levels and archive traversal to three levels; no maximum-file-size exclusion is configured. Those limits and binary-format support mean detection is not exhaustive.
@@ -46,3 +52,6 @@ The weekly job becomes an ongoing default-branch control after the workflow is m
 - [Pinned Gitleaks usage, scan modes, redaction, and configuration documentation](https://github.com/gitleaks/gitleaks/blob/v8.30.1/README.md)
 - [Pinned command implementation, exit handling, and ignore-file loading](https://github.com/gitleaks/gitleaks/blob/v8.30.1/cmd/root.go)
 - [GitHub checkout history coverage](https://github.com/actions/checkout#fetch-all-history-for-all-tags-and-branches)
+- [Node.js filesystem flags and FileHandle API](https://nodejs.org/docs/latest-v22.x/api/fs.html)
+- [Linux open descriptors and O_NOFOLLOW semantics](https://man7.org/linux/man-pages/man2/open.2.html)
+- [Linux procfs file-descriptor paths](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html)
