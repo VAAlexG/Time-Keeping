@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import console from 'node:console';
 import { createHash } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import process from 'node:process';
@@ -223,8 +224,89 @@ async function ensureScanner(directory) {
   return binary;
 }
 
-export async function snapshotTrackedFiles(cwd, destination) {
-  const entries = (await git(cwd, ['ls-files', '--stage', '-z'])).split('\0').filter(Boolean);
+const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+const fileFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const childPath = (parent, name) => `/proc/self/fd/${parent.fd}/${name}`;
+// A spawned process does not inherit Node's extra descriptors. Resolve the
+// still-open parent's descriptor, not /proc/self/fd in the Git child process.
+const repositoryPath = (root) => `/proc/${process.pid}/fd/${root.fd}`;
+
+async function closeHandles(handles) {
+  const results = await Promise.allSettled(handles.reverse().map((handle) => handle.close()));
+  const failure = results.find((result) => result.status === 'rejected');
+  if (failure) throw failure.reason;
+}
+
+function pathFailure(error) {
+  if (['ELOOP', 'ENOTDIR'].includes(error.code))
+    throw new Error(
+      'A repository path is a symlink or unsupported directory type; no external content is read.',
+    );
+  throw error;
+}
+
+async function openRepositoryRoot(cwd, openFile = open) {
+  if (process.platform !== 'linux')
+    throw new Error('Descriptor-anchored snapshots require Linux with procfs.');
+  const handles = [];
+  try {
+    handles.push(await openFile('/', directoryFlags));
+    for (const name of resolve(cwd).split('/').filter(Boolean))
+      handles.push(await openFile(childPath(handles.at(-1), name), directoryFlags));
+    return { root: handles.at(-1), handles };
+  } catch (error) {
+    await closeHandles(handles);
+    pathFailure(error);
+  }
+}
+
+async function readAnchoredFile(root, parts, openFile = open) {
+  const handles = [];
+  let parent = root;
+  try {
+    for (const name of parts.slice(0, -1)) {
+      parent = await openFile(childPath(parent, name), directoryFlags);
+      handles.push(parent);
+    }
+    // O_NONBLOCK prevents a swapped-in FIFO from blocking before fstat can
+    // reject it. Inspect and read this exact inode; never reopen its pathname.
+    const file = await openFile(childPath(parent, parts.at(-1)), fileFlags);
+    handles.push(file);
+    if (!(await file.stat()).isFile())
+      throw new Error('A tracked file has an unsupported working-tree type.');
+    return await file.readFile();
+  } catch (error) {
+    pathFailure(error);
+  } finally {
+    await closeHandles(handles);
+  }
+}
+
+async function assertNoSuppression(root, openFile = open) {
+  try {
+    const content = await readAnchoredFile(root, ['.gitleaksignore'], openFile);
+    if (content.toString().trim())
+      throw new Error('Repository Gitleaks suppression requires explicit private review.');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+// The injected opener is for deterministic filesystem-race regression tests;
+// CLI callers always use Node's open implementation and fixed flags.
+export async function checkRepositorySuppression(cwd, { openFile = open } = {}) {
+  const repository = await openRepositoryRoot(cwd, openFile);
+  try {
+    await assertNoSuppression(repository.root, openFile);
+  } finally {
+    await closeHandles(repository.handles);
+  }
+}
+
+async function snapshotFromRoot(root, destination, openFile = open) {
+  const entries = (await git(repositoryPath(root), ['ls-files', '--stage', '-z']))
+    .split('\0')
+    .filter(Boolean);
   const digests = [];
   let deleted = 0;
   let bytes = 0;
@@ -235,24 +317,13 @@ export async function snapshotTrackedFiles(cwd, destination) {
     if (
       !['100644', '100755'].includes(mode) ||
       isAbsolute(name) ||
-      name.split('/').includes('..') ||
+      name.split('/').some((part) => !part || part === '.' || part === '..') ||
       name.includes('\ufffd')
     )
       throw new Error('Unsupported tracked path, symlink, or submodule requires review.');
-    const source = resolve(cwd, name);
     let content;
     try {
-      // lstat on only the leaf follows symlinked parent directories. Check each
-      // component so a replaced tracked directory cannot import external files.
-      let component = cwd;
-      for (const part of name.split('/')) {
-        component = join(component, part);
-        if ((await lstat(component)).isSymbolicLink())
-          throw new Error('A tracked path includes a symlink; external content is not scanned.');
-      }
-      if (!(await lstat(source)).isFile())
-        throw new Error('A tracked file has an unsupported working-tree type.');
-      content = await readFile(source);
+      content = await readAnchoredFile(root, name.split('/'), openFile);
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
       deleted += 1;
@@ -281,6 +352,45 @@ export async function snapshotTrackedFiles(cwd, destination) {
   };
 }
 
+export async function snapshotTrackedFiles(cwd, destination, { openFile = open } = {}) {
+  const repository = await openRepositoryRoot(cwd, openFile);
+  try {
+    return await snapshotFromRoot(repository.root, destination, openFile);
+  } finally {
+    await closeHandles(repository.handles);
+  }
+}
+
+export async function snapshotGitHistory(cwd, destination, expected) {
+  const temporary = dirname(destination);
+  const bundle = join(temporary, 'history.bundle');
+  const template = join(temporary, 'empty-git-template');
+  await mkdir(template, { mode: 0o700 });
+  // Gitleaks discovers .gitleaksignore under its source even when an explicit
+  // ignore path is supplied. Its history source must therefore be independent
+  // of the mutable working tree. Include detached HEAD as well as every ref.
+  await git(cwd, ['bundle', 'create', bundle, '--all', 'HEAD']);
+  await git(temporary, [
+    'clone',
+    '--mirror',
+    '--no-hardlinks',
+    '--template=' + template,
+    '--',
+    bundle,
+    destination,
+  ]);
+  await assertRepositoryUnchanged(destination, expected);
+  await checkRepositorySuppression(destination);
+  return {
+    source: 'Private bare mirror restored from a bundle of --all and explicit HEAD',
+    commitSha: expected.commitSha,
+    refCount: expected.refCount,
+    refsSha256: expected.refsSha256,
+    reachableCommitCount: expected.reachableCommitCount,
+    commitsSha256: expected.commitsSha256,
+  };
+}
+
 export async function runSecretScan({
   cwd = process.cwd(),
   outputDir = '.codex-tmp/secret-scan',
@@ -305,9 +415,11 @@ export async function runSecretScan({
       maxTargetMegabytes: 0,
       findingsFail: true,
       incompleteScansFail: true,
+      trackedFileReads:
+        'Linux directory descriptors; O_NOFOLLOW at every component; fstat/read on the same file handle',
     },
     provenance: {},
-    coverage: { historyOptions, trackedTree: null },
+    coverage: { historyOptions, historySnapshot: null, trackedTree: null },
     scans: [],
     errors: [],
     limitations: [
@@ -315,6 +427,7 @@ export async function runSecretScan({
       'History covers text patches reachable from all locally available refs and HEAD, including merge-parent diffs; unreachable/deleted remote refs, reflogs, and unavailable objects are outside scope.',
       'Gitleaks reports commits with scanned patches, which can be fewer than reachable commits when commits have no relevant patch.',
       'Current-tree coverage is tracked working-tree files; untracked/ignored local files and deployed secrets are outside scope.',
+      'Descriptor anchoring prevents symlink substitutions from redirecting snapshot reads; it does not freeze in-place writes. The before/after snapshot digest still requires a stable working tree.',
       'Built-in rule filters apply. Binary content, archive/decode depth limits, and historical LFS/submodule payloads limit detection.',
       'This is secret-scanning evidence, not penetration testing or security-assessment acceptance.',
     ],
@@ -330,31 +443,33 @@ export async function runSecretScan({
     await rm(join(privateDirectory, scope + '.metadata.json'), { force: true });
 
   let temporary;
+  let repository;
   try {
-    const historyBefore = await repositoryState(cwd);
+    repository = await openRepositoryRoot(cwd);
+    const anchoredCwd = repositoryPath(repository.root);
+    const historyBefore = await repositoryState(anchoredCwd);
     const { refs, ...historyProvenance } = historyBefore;
     manifest.provenance = {
       ...historyProvenance,
-      dirty: Boolean((await git(cwd, ['status', '--porcelain=v1'])).trim()),
+      dirty: Boolean((await git(anchoredCwd, ['status', '--porcelain=v1'])).trim()),
       shallow: false,
       gitHistoryOverrides: false,
       nodeVersion: process.version,
     };
     await writeFile(join(privateDirectory, 'refs.txt'), refs, { mode: 0o600 });
     // Do not allow an ignored/untracked suppression file in the live Git scan either.
-    try {
-      if (!(await lstat(join(cwd, '.gitleaksignore'))).isFile())
-        throw new Error('Repository Gitleaks suppression has an unsupported file type.');
-      if ((await readFile(join(cwd, '.gitleaksignore'), 'utf8')).trim())
-        throw new Error('Repository Gitleaks suppression requires explicit private review.');
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
+    await assertNoSuppression(repository.root);
     temporary = await mkdtemp(join(tmpdir(), 'timekeeper-secret-scan-'));
     const snapshot = join(temporary, 'tracked-tree');
     await mkdir(snapshot, { mode: 0o700 });
-    manifest.coverage.trackedTree = await snapshotTrackedFiles(cwd, snapshot);
+    manifest.coverage.trackedTree = await snapshotFromRoot(repository.root, snapshot);
     if (!manifest.coverage.trackedTree.filesCopied) throw new Error('No tracked files to scan.');
+    const historySnapshot = join(temporary, 'history');
+    manifest.coverage.historySnapshot = await snapshotGitHistory(
+      anchoredCwd,
+      historySnapshot,
+      historyBefore,
+    );
     const configPath = join(temporary, 'scanner.toml');
     const ignorePath = join(temporary, 'empty.ignore');
     await writeFile(configPath, configText, { mode: 0o600 });
@@ -367,7 +482,7 @@ export async function runSecretScan({
     manifest.scanner.verifiedBinary = true;
     await save();
     for (const [scope, mode, target] of [
-      ['history', 'git', cwd],
+      ['history', 'git', historySnapshot],
       ['tracked-tree', 'dir', snapshot],
     ]) {
       const startedAt = new Date().toISOString();
@@ -408,10 +523,10 @@ export async function runSecretScan({
       });
       await save();
     }
-    await assertRepositoryUnchanged(cwd, historyBefore);
+    await assertRepositoryUnchanged(anchoredCwd, historyBefore);
     const verifyDirectory = join(temporary, 'verification');
     await mkdir(verifyDirectory, { mode: 0o700 });
-    const after = await snapshotTrackedFiles(cwd, verifyDirectory);
+    const after = await snapshotFromRoot(repository.root, verifyDirectory);
     if (after.snapshotSha256 !== manifest.coverage.trackedTree.snapshotSha256)
       throw new Error('Tracked files changed during scanning; repeat against a stable tree.');
     manifest.completed =
@@ -426,6 +541,7 @@ export async function runSecretScan({
         : error.message,
     );
   } finally {
+    if (repository) await closeHandles(repository.handles);
     if (temporary) await rm(temporary, { recursive: true, force: true });
     manifest.finishedAt = new Date().toISOString();
     await save();

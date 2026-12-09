@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,7 +18,9 @@ import { promisify } from 'node:util';
 import {
   assertRepositoryUnchanged,
   assessSecretScan,
+  checkRepositorySuppression,
   repositoryState,
+  snapshotGitHistory,
   snapshotTrackedFiles,
 } from './secret-scan.mjs';
 
@@ -165,6 +177,181 @@ test('a symlinked tracked directory cannot pull private external files into the 
   await assert.rejects(snapshotTrackedFiles(repository, snapshot), /symlink/);
 });
 
+function observedOpener({ before = async () => {}, after = async () => {} } = {}) {
+  const handles = [];
+  return {
+    async openFile(path, flags) {
+      await before(path, flags);
+      const handle = await open(path, flags);
+      handles.push(handle);
+      try {
+        await after(path, flags, handle);
+        return handle;
+      } catch (error) {
+        await handle.close();
+        throw error;
+      }
+    },
+    async assertClosed() {
+      assert.ok(handles.length > 0);
+      for (const handle of handles) await assert.rejects(handle.stat(), { code: 'EBADF' });
+    },
+  };
+}
+
+test('a leaf replaced by a symlink before open is rejected and all descriptors close', async (t) => {
+  const { repository, snapshot, git } = await fixture(t);
+  const tracked = join(repository, 'tracked.txt');
+  const external = join(repository, '..', 'external.txt');
+  await writeFile(tracked, 'tracked content');
+  await writeFile(external, sensitive);
+  await git('add', '.');
+  let swapped = false;
+  const observed = observedOpener({
+    async before(path) {
+      if (!path.endsWith('/tracked.txt')) return;
+      assert.equal(swapped, false);
+      await rename(tracked, tracked + '.held');
+      await symlink(external, tracked);
+      swapped = true;
+    },
+  });
+  await assert.rejects(snapshotTrackedFiles(repository, snapshot, observed), /symlink/);
+  assert.equal(swapped, true);
+  await assert.rejects(readFile(join(snapshot, 'tracked.txt')), { code: 'ENOENT' });
+  await observed.assertClosed();
+});
+
+test('a leaf replaced after open is read only from its original descriptor', async (t) => {
+  const { repository, snapshot, git } = await fixture(t);
+  const tracked = join(repository, 'tracked.txt');
+  const external = join(repository, '..', 'external.txt');
+  await writeFile(tracked, 'original leaf');
+  await writeFile(external, sensitive);
+  await git('add', '.');
+  let swapped = false;
+  const observed = observedOpener({
+    async after(path) {
+      if (!path.endsWith('/tracked.txt')) return;
+      assert.equal(swapped, false);
+      await rename(tracked, tracked + '.held');
+      await symlink(external, tracked);
+      swapped = true;
+    },
+  });
+  await snapshotTrackedFiles(repository, snapshot, observed);
+  assert.equal(swapped, true);
+  assert.equal(await readFile(join(snapshot, 'tracked.txt'), 'utf8'), 'original leaf');
+  await observed.assertClosed();
+});
+
+test('replacing an opened ancestor cannot redirect descendant reads outside the repository', async (t) => {
+  const { repository, snapshot, git } = await fixture(t);
+  const parent = join(repository, 'parent');
+  const external = join(repository, '..', 'external');
+  await mkdir(join(parent, 'inner'), { recursive: true });
+  await mkdir(join(external, 'inner'), { recursive: true });
+  await writeFile(join(parent, 'inner', 'file.txt'), 'original descendant');
+  await writeFile(join(external, 'inner', 'file.txt'), sensitive);
+  await git('add', '.');
+  let swapped = false;
+  const observed = observedOpener({
+    async after(path) {
+      if (!path.endsWith('/parent')) return;
+      assert.equal(swapped, false);
+      await rename(parent, parent + '.held');
+      await symlink(external, parent);
+      swapped = true;
+    },
+  });
+  await snapshotTrackedFiles(repository, snapshot, observed);
+  assert.equal(swapped, true);
+  assert.equal(
+    await readFile(join(snapshot, 'parent', 'inner', 'file.txt'), 'utf8'),
+    'original descendant',
+  );
+  await observed.assertClosed();
+});
+
+test('Git listing and source reads keep the opened root when its pathname is replaced', async (t) => {
+  const { repository, snapshot, git } = await fixture(t);
+  const external = join(repository, '..', 'external');
+  await writeFile(join(repository, 'tracked.txt'), 'original repository');
+  await git('add', '.');
+  await mkdir(external);
+  await writeFile(join(external, 'tracked.txt'), sensitive);
+  let swapped = false;
+  const observed = observedOpener({
+    async after(path) {
+      if (!path.endsWith('/repository')) return;
+      assert.equal(swapped, false);
+      await rename(repository, repository + '.held');
+      await symlink(external, repository);
+      swapped = true;
+    },
+  });
+  const result = await snapshotTrackedFiles(repository, snapshot, observed);
+  assert.equal(swapped, true);
+  assert.equal(result.filesCopied, 1);
+  assert.equal(await readFile(join(snapshot, 'tracked.txt'), 'utf8'), 'original repository');
+  await observed.assertClosed();
+});
+
+test('symlinked repository roots and cwd ancestors are refused with descriptors closed', async (t) => {
+  const { repository, snapshot, git } = await fixture(t);
+  await writeFile(join(repository, 'tracked.txt'), 'original repository');
+  await git('add', '.');
+  const alias = join(repository, '..', 'alias');
+  await symlink(repository, alias);
+  const ancestorAlias = repository + '.parent-alias';
+  await symlink(join(repository, '..'), ancestorAlias);
+  for (const cwd of [alias, join(ancestorAlias, 'repository')]) {
+    const observed = observedOpener();
+    await assert.rejects(snapshotTrackedFiles(cwd, snapshot, observed), /symlink/);
+    await observed.assertClosed();
+  }
+});
+
+test('the suppression precheck rejects a leaf swapped to a symlink before open', async (t) => {
+  const { repository } = await fixture(t);
+  const suppression = join(repository, '.gitleaksignore');
+  const external = join(repository, '..', 'external.txt');
+  await writeFile(suppression, '');
+  await writeFile(external, sensitive);
+  let swapped = false;
+  const observed = observedOpener({
+    async before(path) {
+      if (!path.endsWith('/.gitleaksignore')) return;
+      await rename(suppression, suppression + '.held');
+      await symlink(external, suppression);
+      swapped = true;
+    },
+  });
+  await assert.rejects(checkRepositorySuppression(repository, observed), /symlink/);
+  assert.equal(swapped, true);
+  await observed.assertClosed();
+});
+
+test('the suppression precheck uses its original open file after pathname replacement', async (t) => {
+  const { repository } = await fixture(t);
+  const suppression = join(repository, '.gitleaksignore');
+  const external = join(repository, '..', 'external.txt');
+  await writeFile(suppression, ' \n');
+  await writeFile(external, sensitive);
+  let swapped = false;
+  const observed = observedOpener({
+    async after(path) {
+      if (!path.endsWith('/.gitleaksignore')) return;
+      await rename(suppression, suppression + '.held');
+      await symlink(external, suppression);
+      swapped = true;
+    },
+  });
+  await checkRepositorySuppression(repository, observed);
+  assert.equal(swapped, true);
+  await observed.assertClosed();
+});
+
 async function committedFixture(t) {
   const result = await fixture(t);
   await writeFile(join(result.repository, 'tracked.txt'), 'unchanged tree');
@@ -175,6 +362,23 @@ async function committedFixture(t) {
   const second = (await result.git('rev-parse', 'HEAD')).stdout.trim();
   return { ...result, first, second };
 }
+
+test('the private history mirror preserves detached HEAD and every non-HEAD ref independently', async (t) => {
+  const { repository, git, first } = await committedFixture(t);
+  await git('checkout', '--quiet', '--detach', first);
+  await git('commit', '--quiet', '--allow-empty', '-m', 'Detached fixture commit');
+  const before = await repositoryState(repository);
+  const destination = join(repository, '..', 'history');
+  const snapshot = await snapshotGitHistory(repository, destination, before);
+  assert.equal(snapshot.commitSha, before.commitSha);
+  assert.equal(snapshot.refsSha256, before.refsSha256);
+  assert.equal(snapshot.reachableCommitCount, 3);
+  await writeFile(join(repository, '.gitleaksignore'), sensitive);
+  await git('commit', '--quiet', '--allow-empty', '-m', 'Later source mutation');
+  await assertRepositoryUnchanged(destination, before);
+  await assert.rejects(readFile(join(destination, '.gitleaksignore')), { code: 'ENOENT' });
+  await assert.rejects(assertRepositoryUnchanged(repository, before), /HEAD or history changed/);
+});
 
 test('moving detached HEAD with unchanged refs and tree invalidates recorded provenance', async (t) => {
   const { repository, git, first, second } = await committedFixture(t);
