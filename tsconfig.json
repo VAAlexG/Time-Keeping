@@ -19,7 +19,7 @@
       "node",
       "vitest/globals",
       "@cloudflare/workers-types",
-      "@cloudflare/vitest-pool-workers/types"
+      "@cloudflare/vitest-plugin/types"
     ]
   },
   "include": [
