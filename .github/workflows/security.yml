@@ -3,7 +3,7 @@ name: Security evidence
 on:
   pull_request:
   push:
-    branches: [main, feature/xpm-access-security]
+    branches: [main, feature/xpm-access-security, feature/xpm-read-proof]
   schedule:
     - cron: '17 2 * * 1'
   workflow_dispatch:
@@ -12,6 +12,32 @@ permissions:
   contents: read
 
 jobs:
+  secret-scan:
+    name: Secret scan evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test scan failure handling and evidence redaction
+        run: node --test scripts/secret-scan.test.mjs
+      - name: Scan complete available history and tracked files
+        run: node scripts/secret-scan.mjs
+      - name: Preserve coverage and status summary only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: secret-scan-summary
+          path: .codex-tmp/secret-scan/summary.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 90
+
   dependency-audit:
     name: Dependency audit evidence
     runs-on: ubuntu-latest

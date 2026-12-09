@@ -34,6 +34,12 @@ CodeQL uploads analysis to GitHub code scanning and preserves its SARIF output a
 
 Artifacts are retained for 90 days. Preserve an approved dated evidence copy separately when the assessment requires longer retention. The scheduled workflow runs from the default branch after the change is merged; a draft branch workflow is not an established ongoing production control.
 
+## Secret scanning
+
+The security workflow also runs the pinned Gitleaks CLI against complete available Git history and an isolated snapshot of tracked working-tree files. Run `node --test scripts/secret-scan.test.mjs` and `node scripts/secret-scan.mjs` locally on Linux x64. Findings, incomplete coverage, and scanner failures fail the job. Its public artifact contains only the coverage/status summary; redacted location metadata remains excluded from public uploads.
+
+See [Repeatable secret scanning](./security-secret-scanning.md) for release/checksum verification, coverage limits, private triage, and evidence retention. Preserve a run for the exact assessed revision. A zero-finding scan is evidence within its recorded scope, not a guarantee that credentials have never been exposed.
+
 ## Dependency remediation decisions
 
 The December 2026 maintenance update raises Hono and Zod to patched releases, refreshes the affected development dependencies, and replaces the deprecated `@cloudflare/vitest-pool-workers` with `@cloudflare/vitest-plugin`. The repository already used `cloudflareTest`, so the migration updates its package/import/type name while retaining the existing D1 test setup. Vitest remains on major 4 and Wrangler on major 4.
@@ -54,7 +60,7 @@ Before describing the application as assessed, establish:
 
 - The exact deployed revision, environment, routes, database bindings, and whether the test results apply to it.
 - Authenticated application tests across employee, reviewer, administrator, and unauthenticated roles, including cross-user access, CSRF, OAuth replay/state binding, export access, and error/log handling.
-- Secret-scanning coverage, results, disposition, and a safe way to provide evidence without exposing credentials.
+- A dated secret-scanning run for the assessed revision, with privately recorded dispositions for any findings.
 - Cloudflare Access and Microsoft Entra MFA policies, administrator access, token/secret storage, transport protection, retention, recovery, and incident-response evidence.
 - A findings register with impact, affected revisions, fixes or accepted dispositions, and retest evidence.
 - Xero's actual assessment scope, required evidence format, acceptance criteria, and whether an independent assessment is required.
