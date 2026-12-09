@@ -24,17 +24,28 @@ const PROJECT = '40000000-0000-4000-8000-000000000001';
 const LOCKED_ENTRY = '50000000-0000-4000-8000-000000000001';
 const TRAINING = '00000000-0000-4000-8000-000000000002';
 
-const COVERAGE_FROM = Date.parse('2026-10-30T10:00:00.000Z'); // Friday 20:00 Brisbane
-const CUTOFF_AT = Date.parse('2026-11-06T10:00:00.000Z'); // Friday 20:00 Brisbane
-const NOW = new Date('2026-11-07T02:00:00.000Z');
-const EXPIRES_AT = new Date('2026-11-08T02:00:00.000Z');
-const NEXT_CUTOFF = Date.parse('2026-11-13T10:00:00.000Z');
-const NEXT_NOW = new Date('2026-11-14T02:00:00.000Z');
-const RECIPIENTS = [
-  'alexg@versatileaccounting.com.au',
-  'brendong@versatileaccounting.com.au',
-  'suzieg@versatileaccounting.com.au',
-];
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
+const WEEK_MS = 7 * DAY_MS;
+// The D1 guards use SQLite's wall clock, which an injected store clock does not
+// override. Keep a completed Friday period and a future expiry relative to one
+// captured timestamp, preserving the same weekdays and boundary assertions.
+const NOW = new Date();
+const lastFriday = new Date(NOW);
+lastFriday.setUTCHours(10, 0, 0, 0); // Friday 20:00 Brisbane
+lastFriday.setUTCDate(lastFriday.getUTCDate() - ((lastFriday.getUTCDay() + 2) % 7));
+if (lastFriday.getTime() > NOW.getTime()) lastFriday.setUTCDate(lastFriday.getUTCDate() - 7);
+const CUTOFF_AT = lastFriday.getTime();
+const COVERAGE_FROM = CUTOFF_AT - WEEK_MS;
+const EXPIRES_AT = new Date(NOW.getTime() + DAY_MS);
+const NEXT_CUTOFF = CUTOFF_AT + WEEK_MS;
+const NEXT_NOW = new Date(NEXT_CUTOFF + 16 * HOUR_MS); // Saturday 12:00 Brisbane
+const WORK_MONDAY = CUTOFF_AT - 4 * DAY_MS - 10 * HOUR_MS; // Monday 10:00 Brisbane
+
+function workDate(dayOffset = 0, hourOffset = 0): Date {
+  return new Date(WORK_MONDAY + dayOffset * DAY_MS + hourOffset * HOUR_MS);
+}
+const RECIPIENTS = ['admin@example.test', 'manager@example.test', 'reviewer@example.test'];
 const INTERNAL_WORK = {
   workType: 'internal' as const,
   internalActivityId: TRAINING,
@@ -101,7 +112,7 @@ async function seedUsersAndPeriod(input: { published?: boolean; lockedEntry?: bo
     ).bind(
       ADMIN,
       'subject:admin',
-      'admin@versatileaccounting.com.au',
+      'admin@example.test',
       'Admin',
       'admin',
       COVERAGE_FROM,
@@ -115,8 +126,8 @@ async function seedUsersAndPeriod(input: { published?: boolean; lockedEntry?: bo
     ).bind(
       OWNER,
       'subject:owner',
-      'owner@versatileaccounting.com.au',
-      'Alex',
+      'owner@example.test',
+      'Employee',
       'employee',
       COVERAGE_FROM,
       COVERAGE_FROM,
@@ -129,7 +140,7 @@ async function seedUsersAndPeriod(input: { published?: boolean; lockedEntry?: bo
     ).bind(
       OTHER,
       'subject:other',
-      'other@versatileaccounting.com.au',
+      'other@example.test',
       'Other employee',
       'employee',
       COVERAGE_FROM,
@@ -176,16 +187,16 @@ async function seedUsersAndPeriod(input: { published?: boolean; lockedEntry?: bo
       ).bind(
         LOCKED_ENTRY,
         PROJECT,
-        Date.parse('2026-11-02T00:00:00.000Z'),
-        Date.parse('2026-11-02T01:00:00.000Z'),
+        workDate().getTime(),
+        workDate(0, 1).getTime(),
         COVERAGE_FROM,
         COVERAGE_FROM,
         OWNER,
         CUTOFF_AT,
         PERIOD,
         LOCKED_ENTRY,
-        Date.parse('2026-11-02T00:00:00.000Z'),
-        Date.parse('2026-11-02T01:00:00.000Z'),
+        workDate().getTime(),
+        workDate(0, 1).getTime(),
       ),
     ]);
   }
@@ -210,7 +221,7 @@ async function openWindow(input: { now?: Date; expiresAt?: Date } = {}) {
     closePeriodId: PERIOD,
     userId: OWNER,
     actorUserId: ADMIN,
-    reason: 'Alex omitted completed time from the published week.',
+    reason: 'Employee omitted completed time from the published week.',
     expiresAt: input.expiresAt ?? EXPIRES_AT,
     now: input.now ?? NOW,
   });
@@ -220,10 +231,7 @@ function timeStore(now = NOW) {
   return new D1TimeStore(env.DB, () => now);
 }
 
-async function createDraft(
-  start = new Date('2026-11-02T00:00:00.000Z'),
-  end = new Date('2026-11-02T01:00:00.000Z'),
-) {
+async function createDraft(start = workDate(), end = workDate(0, 1)) {
   return timeStore().createEntry(OWNER, {
     ...INTERNAL_WORK,
     notes: 'Late training entry',
@@ -294,17 +302,12 @@ describe('audited late-entry amendment acceptance', () => {
       ownerStore.createEntry(OWNER, {
         ...INTERNAL_WORK,
         notes: 'Crosses Brisbane midnight',
-        startAt: new Date('2026-10-31T13:30:00.000Z'),
-        endAt: new Date('2026-10-31T14:30:00.000Z'),
+        startAt: new Date(COVERAGE_FROM + 27.5 * HOUR_MS),
+        endAt: new Date(COVERAGE_FROM + 28.5 * HOUR_MS),
       }),
     ).rejects.toThrow('AMENDMENT_SINGLE_DAY_REQUIRED');
     await expect(
-      ownerStore.clockIn(
-        OWNER,
-        INTERNAL_WORK,
-        'Historic timers are forbidden',
-        new Date('2026-11-02T00:00:00.000Z'),
-      ),
+      ownerStore.clockIn(OWNER, INTERNAL_WORK, 'Historic timers are forbidden', workDate()),
     ).rejects.toThrow('LOCKED_PERIOD');
     await expect(
       env.DB.prepare('UPDATE time_entries SET user_id = ? WHERE id = ?')
@@ -318,10 +321,7 @@ describe('audited late-entry amendment acceptance', () => {
     await seedUsersAndPeriod();
     const window = await openWindow();
     const first = await createDraft();
-    const second = await createDraft(
-      new Date('2026-11-03T00:00:00.000Z'),
-      new Date('2026-11-03T01:00:00.000Z'),
-    );
+    const second = await createDraft(workDate(1), workDate(1, 1));
     const store = timeStore();
     const updated = await store.updateEntry(OWNER, first.id, {
       ...INTERNAL_WORK,
@@ -372,8 +372,8 @@ describe('audited late-entry amendment acceptance', () => {
       expiredStore.createEntry(OWNER, {
         ...INTERNAL_WORK,
         notes: 'Expired create',
-        startAt: new Date('2026-11-04T00:00:00.000Z'),
-        endAt: new Date('2026-11-04T01:00:00.000Z'),
+        startAt: workDate(2),
+        endAt: workDate(2, 1),
       }),
     ).rejects.toThrow('LOCKED_PERIOD');
     await expect(
@@ -396,7 +396,7 @@ describe('audited late-entry amendment acceptance', () => {
         db: env.DB,
         windowId: window.id,
         actorUserId: ADMIN,
-        reason: 'Alex confirmed all missing entries are complete.',
+        reason: 'Employee confirmed all missing entries are complete.',
         recipients: RECIPIENTS,
         now: NOW,
       }),
@@ -412,7 +412,7 @@ describe('audited late-entry amendment acceptance', () => {
       db: env.DB,
       windowId: window.id,
       actorUserId: ADMIN,
-      reason: 'Alex confirmed all missing entries are complete.',
+      reason: 'Employee confirmed all missing entries are complete.',
       recipients: RECIPIENTS,
       now: NOW,
     });
@@ -476,7 +476,7 @@ describe('audited late-entry amendment acceptance', () => {
       db: env.DB,
       windowId: window.id,
       actorUserId: ADMIN,
-      reason: 'Alex confirmed all missing entries are complete.',
+      reason: 'Employee confirmed all missing entries are complete.',
       recipients: RECIPIENTS,
       now: new Date(NOW.getTime() + 60_000),
     });
@@ -500,7 +500,7 @@ describe('audited late-entry amendment acceptance', () => {
         `UPDATE close_amendment_windows
            SET status = 'finalizing', finalized_by_user_id = ?, finalizing_at = ?,
              finalize_reason = ?, updated_at = ? WHERE id = ? AND status = 'open'`,
-      ).bind(ADMIN, timestamp, 'Alex confirmed recovered finalization.', timestamp, window.id),
+      ).bind(ADMIN, timestamp, 'Employee confirmed recovered finalization.', timestamp, window.id),
       env.DB.prepare(
         `UPDATE time_entries SET locked_at = ?, close_period_id = ?,
              revision = revision + 1, updated_at = ?
@@ -564,7 +564,11 @@ describe('audited late-entry amendment acceptance', () => {
     expect(await rowCount('report_versions')).toBe(1);
     expect(await rowCount('report_delivery_outbox')).toBe(0);
 
-    const weekly = await buildWeeklyWorkbook(timeStore(), '2026-11-02', NEXT_NOW);
+    const weekly = await buildWeeklyWorkbook(
+      timeStore(),
+      workDate().toISOString().slice(0, 10),
+      NEXT_NOW,
+    );
     expect(weekly.totalMs).toBe(60 * 60_000);
     const scheduled = await runScheduledFridayCloses({
       db: env.DB,
@@ -603,14 +607,14 @@ function bindings(): Env {
     ASSETS: { fetch: async () => new Response('asset') } as unknown as Fetcher,
     ACCESS_TEAM_DOMAIN: 'https://example.cloudflareaccess.com',
     ACCESS_AUD: 'test-audience',
-    ALLOWED_EMAIL_DOMAIN: 'versatileaccounting.com.au',
-    ADMIN_EMAILS: 'alexg@versatileaccounting.com.au',
-    REPORT_VIEWER_EMAILS: 'suzieg@versatileaccounting.com.au',
+    ALLOWED_EMAIL_DOMAIN: 'example.test',
+    ADMIN_EMAILS: 'admin@example.test',
+    REPORT_VIEWER_EMAILS: 'reviewer@example.test',
     WEEKLY_REPORT_RECIPIENTS: RECIPIENTS.join(','),
     RESEND_API_KEY: 're_test_key',
-    EMAIL_FROM: 'Timekeeper <reports@example.com>',
-    WEEKLY_REPORT_RECIPIENT: 'weekly@example.com',
-    REPORT_TEST_RECIPIENT: 'test@example.com',
+    EMAIL_FROM: 'Timekeeper <reports@example.test>',
+    WEEKLY_REPORT_RECIPIENT: 'weekly@example.test',
+    REPORT_TEST_RECIPIENT: 'test@example.test',
   };
 }
 
@@ -650,9 +654,9 @@ function apiHeaders(session: Awaited<ReturnType<typeof signIn>>, csrf = true) {
 
 describe('late-entry amendment API authorization', () => {
   it('requires admin+CSRF for mutation and reveals only the actor-owned current window', async () => {
-    const admin = await signIn('alexg@versatileaccounting.com.au');
-    const owner = await signIn('employee@versatileaccounting.com.au');
-    const other = await signIn('other@versatileaccounting.com.au');
+    const admin = await signIn('admin@example.test');
+    const owner = await signIn('employee@example.test');
+    const other = await signIn('other@example.test');
     await env.DB.batch([
       env.DB.prepare(
         `INSERT INTO close_periods

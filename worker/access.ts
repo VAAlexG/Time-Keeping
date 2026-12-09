@@ -53,6 +53,8 @@ export const verifyAccessIdentity: IdentityVerifier = async (request, env) => {
     issuer: domain,
     audience: env.ACCESS_AUD,
     algorithms: ['RS256'],
+    // jose validates exp when present; Access identity must never be timeless.
+    requiredClaims: ['exp'],
   });
   const subject = stringClaim(payload, 'sub');
   const email = stringClaim(payload, 'email')?.toLowerCase();
