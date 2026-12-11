@@ -76,6 +76,7 @@ import {
 } from './access';
 import { csrfToken, validCsrf } from './csrf';
 import type { Env } from './env';
+import { xpmReadRoutes } from './xpm-read-routes';
 import {
   billingReviewData,
   billingReviewPreview,
@@ -456,9 +457,37 @@ function totals(entries: TimeEntry[], from: Date, to: Date, now = new Date()) {
   };
 }
 
-export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdentity) {
+export function createApp(
+  identityVerifier: IdentityVerifier = verifyAccessIdentity,
+  options: { xpmReadOnly?: boolean } = {},
+) {
   const app = new Hono<AppContext>();
   app.use('*', secureHeaders());
+  if (options.xpmReadOnly) {
+    const allowedRequests = new Set([
+      'GET /api/session',
+      'GET /api/health',
+      'GET /api/xpm-read/status',
+      'POST /api/xpm-read/oauth/start',
+      'GET /api/xpm-read/oauth/callback',
+      'POST /api/xpm-read/practice',
+      'POST /api/xpm-read/proof',
+      'POST /api/xpm-read/disconnect',
+    ]);
+    app.use('/api/*', async (context, next) => {
+      if (!allowedRequests.has(`${context.req.method} ${context.req.path}`)) {
+        context.header('Cache-Control', 'no-store');
+        return context.json(
+          {
+            error: 'This test deployment only supports Practice Manager connection checks.',
+            code: 'TEST_ROUTE_DISABLED',
+          },
+          404,
+        );
+      }
+      await next();
+    });
+  }
   app.use('/api/*', bodyLimit({ maxSize: 1024 * 1024 }));
   app.use('/api/*', async (context, next) => {
     context.header('Cache-Control', 'no-store');
@@ -498,6 +527,8 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
     await next();
   });
 
+  app.route('/api/xpm-read', xpmReadRoutes());
+
   app.get('/api/health', async (context) => {
     await context.env.DB.prepare('SELECT 1').first();
     return context.json({
@@ -511,15 +542,16 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
     const actor = context.get('actor');
     return context.json({
       authenticated: true,
+      deploymentMode: options.xpmReadOnly ? 'xpm-read-test' : 'standard',
       csrfToken: csrfToken(context),
       user: {
         id: actor.id,
         email: actor.email,
         displayName: actor.displayName,
         role: actor.role,
-        canViewReports: canViewReports(actor, context.env),
-        canManageSchedule: canManageSchedule(actor),
-        canReviewBilling: canReviewBilling(actor, context.env),
+        canViewReports: !options.xpmReadOnly && canViewReports(actor, context.env),
+        canManageSchedule: !options.xpmReadOnly && canManageSchedule(actor),
+        canReviewBilling: !options.xpmReadOnly && canReviewBilling(actor, context.env),
       },
       logoutUrl: '/cdn-cgi/access/logout',
     });
