@@ -29,9 +29,21 @@ openid profile email offline_access practicemanager.client.read practicemanager.
 
 The two resource read scopes and `offline_access` must be evidenced by the token response or the documented scope claim in the access token returned directly by Xero. This is provider grant metadata; it is not used to authenticate application users. Refresh may retain a previously verified grant if the response omits grant metadata, as permitted by OAuth. Any additional scope outside the allowlist blocks this proof, including earlier additive Accounting or broad Practice Manager grants. That is an intentional isolation gate. The implementation never revokes an existing grant automatically.
 
-## Complete the proof from an authenticated admin session
+## Complete the proof from the admin screen
 
-All routes are below the application's Access identity middleware and require an administrator. POST requests also require the existing session CSRF cookie/header. No public setup endpoint or new UI is provided.
+Open **Practice Manager** in the admin navigation, or visit `/?setup=xpm-read` on the intended authenticated deployment. All setup routes are below the application's Access identity middleware and require an administrator. POST requests also require the existing session CSRF cookie/header. The screen performs status reads on load; it does not start consent, select a practice or run a proof automatically.
+
+1. Review the configuration state. A disabled feature does not inspect stored connection records, so it does not establish that old credentials have been removed.
+2. Select **Connect with Xero** when the app and intended practice are ready for consent. The browser only accepts Xero's exact HTTPS authorisation endpoint. Tokens stay on the server.
+3. After returning from Xero, review the pending practice choices and confirm the exact intended practice UUID. Selection remains explicit even when there is only one choice. Expired or stale authorisations require a fresh start.
+4. Review the selected practice and trigger the read check. The screen uses its current server-confirmed revision and displays the matching proof outcome and counts. It does not treat an old proof for another practice or revision as evidence for this connection.
+5. If needed, explicitly remove the local connection. This clears local credentials and pending selections; it does not revoke Xero consent.
+
+The callback returns to the fixed setup page after success or failure. Failures use only a fixed outcome code; provider descriptions, authorisation codes and state are never copied into the landing URL. The screen does not automatically retry failed or rate-limited actions.
+
+For an isolated test, follow the [test-deployment guide](./xpm-read-test-deployment.md). Its separate Worker entry exposes only session, health and XPM setup endpoints, with no scheduled handler. The screen in this deployment does not load the time dashboard, reports, billing, FYI or Projects controls. An administrator sign-in is still required.
+
+## Same-session API reference
 
 Use these requests only in an already authenticated administrator session on the intended app origin. They can be issued through the browser's developer console or an equivalent authorised same-session client. Do not copy production tokens or secrets into the console or a support message.
 
@@ -57,7 +69,7 @@ const post = async (path, body = {}) => {
 ```
 
 1. Inspect `GET /api/xpm-read/status`. Confirm the feature is enabled and configuration is valid. An off status intentionally does not inspect connection storage; it is not proof that stored credentials have been deleted.
-2. When the app and test-practice consent have been authorised, call `POST /api/xpm-read/oauth/start`. Navigate to the returned `authorisationUrl` to complete Xero consent. The callback redirects to `/api/xpm-read/status` and leaves practice selection pending.
+2. When the app and test-practice consent have been authorised, call `POST /api/xpm-read/oauth/start`. Navigate to the returned `authorisationUrl` to complete Xero consent. The callback redirects to `/?setup=xpm-read` and leaves practice selection pending. Fetch `/api/xpm-read/status` to inspect it through this API reference.
 3. Review the returned pending ID and practice choices. Connections belonging to Accounting or HQ are excluded even when they coexist in Xero's connection list. Practice names may be null. Independently confirm the intended practice UUID; there is no automatic first-tenant selection.
 4. Call `POST /api/xpm-read/practice` with the pending ID and exact verified UUID:
 

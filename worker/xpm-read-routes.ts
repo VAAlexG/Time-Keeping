@@ -41,8 +41,29 @@ export function xpmReadRoutes() {
     ),
   );
   app.get('/oauth/callback', async (context) => {
-    await finishConnection(context.env, context.get('actor'), new URL(context.req.url));
-    return context.redirect('/api/xpm-read/status');
+    context.header('Referrer-Policy', 'no-referrer');
+    const landing = '/?setup=xpm-read';
+    try {
+      await finishConnection(context.env, context.get('actor'), new URL(context.req.url));
+      return context.redirect(landing, 303);
+    } catch (error) {
+      // Only fixed, non-sensitive outcomes may reach the browser URL. Never copy
+      // provider descriptions, authorisation codes, state or exception messages.
+      const outcomes: Record<string, string> = {
+        CONSENT_DECLINED: 'declined',
+        OAUTH_STATE: 'expired',
+        OAUTH_CODE: 'expired',
+        NO_PRACTICE: 'no-practice',
+        SCOPE: 'scope',
+        DISABLED: 'configuration',
+        CONFIGURATION: 'configuration',
+        MIGRATION: 'configuration',
+        RATE_LIMIT: 'rate-limit',
+      };
+      const outcome =
+        error instanceof XpmReadProblem ? (outcomes[error.code] ?? 'failed') : 'failed';
+      return context.redirect(`${landing}&xpm_error=${outcome}`, 303);
+    }
   });
   app.post('/practice', async (context) => {
     const parsed = z

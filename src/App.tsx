@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import XpmReadSetup from './XpmReadSetup';
 import {
   api,
   downloadClientReport,
@@ -48,6 +49,7 @@ type View =
   | 'schedule'
   | 'reports'
   | 'billing'
+  | 'xpm'
   | 'projects'
   | 'practice';
 type WorkForm = {
@@ -4116,6 +4118,7 @@ function Practice({
 
 export default function App() {
   const [csrf, setCsrf] = useState('');
+  const [deploymentMode, setDeploymentMode] = useState<'standard' | 'xpm-read-test'>('standard');
   const [user, setUser] = useState<SignedInUser | null>(null);
   const [users, setUsers] = useState<SignedInUser[]>([]);
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
@@ -4153,6 +4156,13 @@ export default function App() {
       .then((result) => {
         setCsrf(result.csrfToken);
         setUser(result.user);
+        setDeploymentMode(result.deploymentMode ?? 'standard');
+        if (
+          result.user.role === 'admin' &&
+          (result.deploymentMode === 'xpm-read-test' ||
+            new URLSearchParams(window.location.search).get('setup') === 'xpm-read')
+        )
+          setView('xpm');
       })
       .catch((caught) =>
         setError(
@@ -4162,14 +4172,14 @@ export default function App() {
       .finally(() => setSessionLoading(false));
   }, []);
   useEffect(() => {
-    if (user?.role === 'admin')
+    if (user?.role === 'admin' && deploymentMode !== 'xpm-read-test')
       api<{ users: SignedInUser[] }>('/api/users')
         .then((result) => setUsers(result.users))
         .catch(() => undefined);
-  }, [user]);
+  }, [user, deploymentMode]);
   useEffect(() => {
-    if (csrf) void refresh();
-  }, [csrf, refresh]);
+    if (csrf && deploymentMode !== 'xpm-read-test') void refresh();
+  }, [csrf, deploymentMode, refresh]);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
@@ -4266,11 +4276,17 @@ export default function App() {
         </section>
       </main>
     );
-  const views: View[] = ['dashboard', 'history', 'priorities'];
-  if (user.canManageSchedule) views.push('schedule');
-  if (user.canViewReports) views.push('reports');
-  if (user.canReviewBilling || user.role === 'admin') views.push('billing');
-  if (user.role === 'admin') views.push('projects', 'practice');
+  const setupOnly = deploymentMode === 'xpm-read-test';
+  const views: View[] = setupOnly ? [] : ['dashboard', 'history', 'priorities'];
+  if (!setupOnly) {
+    if (user.canManageSchedule) views.push('schedule');
+    if (user.canViewReports) views.push('reports');
+    if (user.canReviewBilling || user.role === 'admin') views.push('billing');
+  }
+  if (user.role === 'admin') {
+    views.push('xpm');
+    if (!setupOnly) views.push('projects', 'practice');
+  }
   const viewLabels: Record<View, string> = {
     dashboard: 'Dashboard',
     history: 'History',
@@ -4278,6 +4294,7 @@ export default function App() {
     schedule: 'Schedule',
     reports: 'Reports',
     billing: 'Billing review',
+    xpm: 'Practice Manager',
     projects: 'Xero Projects',
     practice: 'Practice admin',
   };
@@ -4288,7 +4305,7 @@ export default function App() {
           <img src="/brand/va-logo.png" alt="Versatile Accounting" />
           <div>
             <strong>Timekeeper</strong>
-            <span>Australia / Brisbane</span>
+            <span>{setupOnly ? 'Practice Manager connection test' : 'Australia / Brisbane'}</span>
           </div>
         </div>
         <nav aria-label="Main navigation">
@@ -4304,9 +4321,11 @@ export default function App() {
         </nav>
         <div className="header-actions">
           <span className="signed-in-user">{user.displayName}</span>
-          <button className="button primary compact" onClick={openNew}>
-            + Add time
-          </button>
+          {!setupOnly && (
+            <button className="button primary compact" onClick={openNew}>
+              + Add time
+            </button>
+          )}
           <a className="link-button" href="/cdn-cgi/access/logout">
             Log out
           </a>
@@ -4326,7 +4345,14 @@ export default function App() {
         {amendmentWindow && (view === 'dashboard' || view === 'history') && (
           <AmendmentWindowBanner window={amendmentWindow} onAddTime={openAmendmentNew} />
         )}
-        {loading && !dashboard ? (
+        {view === 'xpm' && user.role === 'admin' ? (
+          <XpmReadSetup csrf={csrf} />
+        ) : setupOnly ? (
+          <section className="panel">
+            <h1>Practice Manager connection test</h1>
+            <p>An administrator account is required to set up the Practice Manager connection.</p>
+          </section>
+        ) : loading && !dashboard ? (
           <div className="loading">Loading your time...</div>
         ) : (
           dashboard &&

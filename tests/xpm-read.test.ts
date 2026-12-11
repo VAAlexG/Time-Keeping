@@ -915,8 +915,8 @@ describe('admin-only existing-session XPM proof routes', () => {
     const callback = await call(`/api/xpm-read/oauth/callback?state=${state}&code=fixture`, {
       headers,
     });
-    expect(callback.status).toBe(302);
-    expect(callback.headers.get('Location')).toBe('/api/xpm-read/status');
+    expect(callback.status).toBe(303);
+    expect(callback.headers.get('Location')).toBe('/?setup=xpm-read');
     const pendingStatus = (await (await call('/api/xpm-read/status', { headers })).json()) as {
       pending: { pendingId: string }[];
     };
