@@ -176,6 +176,7 @@ async function exchange(
   fetcher: typeof fetch,
   now: number,
   previous?: TokenSet,
+  clock: () => number = () => now,
 ) {
   const response = await send(fetcher, TOKEN_URL, {
     method: 'POST',
@@ -192,7 +193,7 @@ async function exchange(
       'Xero rejected authorisation. Check the approved app and reconnect.',
       503,
     );
-  requireSuccess(response, now);
+  requireSuccess(response, clock());
   const body = await boundedJson(response, 64 * 1024);
   if (
     !record(body) ||
@@ -462,8 +463,10 @@ export async function selectPractice(
 export async function accessToken(
   env: XpmReadEnv,
   fetcher: typeof fetch = fetch,
-  now = Date.now(),
+  clockOrNow: (() => number) | number = Date.now,
 ) {
+  const clock = typeof clockOrNow === 'number' ? () => clockOrNow : clockOrNow;
+  const now = clock();
   config(env);
   const current = await connection(env);
   if (
@@ -502,9 +505,9 @@ export async function accessToken(
   const lease = crypto.randomUUID();
   const claimed = await env.DB.prepare(
     `UPDATE xpm_read_connection SET refresh_lease_token=?,refresh_lease_until=?
-    WHERE id=1 AND connected=1 AND connection_revision=? AND token_revision=? AND refresh_lease_until<=? RETURNING id`,
+    WHERE id=1 AND connected=1 AND connection_revision=? AND token_revision=? AND refresh_lease_until<=? AND throttle_until<=? RETURNING id`,
   )
-    .bind(lease, now + 60_000, current.connection_revision, current.token_revision, now)
+    .bind(lease, now + 60_000, current.connection_revision, current.token_revision, now, now)
     .first();
   if (!claimed)
     throw new XpmReadProblem(
@@ -520,6 +523,7 @@ export async function accessToken(
       fetcher,
       now,
       tokens,
+      clock,
     );
     const saved = await env.DB.prepare(
       `UPDATE xpm_read_connection SET encrypted_tokens=?,scopes_json=?,expires_at=?,
@@ -544,6 +548,18 @@ export async function accessToken(
       );
     return result(refreshed.tokens, saved.token_revision);
   } catch (error) {
+    if (error instanceof XpmReadProblem && error.code === 'RATE_LIMIT')
+      await env.DB.prepare(
+        `UPDATE xpm_read_connection SET throttle_until=MAX(throttle_until,?)
+        WHERE id=1 AND connected=1 AND connection_revision=? AND token_revision=? AND refresh_lease_token=?`,
+      )
+        .bind(
+          clock() + error.retryAfterSeconds * 1000,
+          current.connection_revision,
+          current.token_revision,
+          lease,
+        )
+        .run();
     if (
       error instanceof XpmReadProblem &&
       ['RECONNECT', 'SCOPE', 'TOKEN_RESPONSE'].includes(error.code)

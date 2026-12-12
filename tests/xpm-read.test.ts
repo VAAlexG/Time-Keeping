@@ -408,6 +408,103 @@ describe('isolated XPM read authorisation', () => {
 });
 
 describe('rotating XPM credentials', () => {
+  it('persists a token-endpoint pause and makes no refresh attempt until it expires', async () => {
+    const testEnv = bindings();
+    const original = await connect(testEnv);
+    await env.DB.prepare('UPDATE xpm_read_connection SET expires_at=? WHERE id=1').bind(NOW).run();
+    let time = NOW;
+    const fetcher = provider({
+      [TOKEN]: () => {
+        time += 12_000;
+        return json({}, 429, { 'Retry-After': '120' });
+      },
+    });
+    await expect(accessToken(testEnv, fetcher, () => time)).rejects.toMatchObject({
+      code: 'RATE_LIMIT',
+      retryAfterSeconds: 120,
+    });
+    expect(await connection(testEnv)).toMatchObject({
+      throttle_until: NOW + 132_000,
+      encrypted_tokens: original.encrypted_tokens,
+      reconnect_required: 0,
+      refresh_lease_token: null,
+      refresh_lease_until: 0,
+    });
+    await expect(accessToken(testEnv, fetcher, NOW + 131_000)).rejects.toMatchObject({
+      code: 'RATE_LIMIT',
+      retryAfterSeconds: 1,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const retry = provider();
+    expect(await accessToken(testEnv, retry, NOW + 132_000)).toMatchObject({
+      connectionRevision: original.connection_revision,
+      tokenRevision: original.token_revision + 1,
+    });
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it('interprets a token Retry-After date against the response time', async () => {
+    const testEnv = bindings();
+    await connect(testEnv);
+    await env.DB.prepare('UPDATE xpm_read_connection SET expires_at=? WHERE id=1').bind(NOW).run();
+    let time = NOW;
+    const fetcher = provider({
+      [TOKEN]: () => {
+        time += 12_000;
+        return json({}, 429, { 'Retry-After': new Date(NOW + 30_000).toUTCString() });
+      },
+    });
+    await expect(accessToken(testEnv, fetcher, () => time)).rejects.toMatchObject({
+      code: 'RATE_LIMIT',
+      retryAfterSeconds: 18,
+    });
+    expect((await connection(testEnv))?.throttle_until).toBe(NOW + 30_000);
+  });
+
+  it('keeps a longer concurrent pause when a token response asks for a shorter pause', async () => {
+    const testEnv = bindings();
+    await connect(testEnv);
+    await env.DB.prepare('UPDATE xpm_read_connection SET expires_at=? WHERE id=1').bind(NOW).run();
+    const fetcher = provider({
+      [TOKEN]: async () => {
+        await env.DB.prepare('UPDATE xpm_read_connection SET throttle_until=? WHERE id=1')
+          .bind(NOW + 300_000)
+          .run();
+        return json({}, 429, { 'Retry-After': '30' });
+      },
+    });
+    await expect(accessToken(testEnv, fetcher, NOW)).rejects.toMatchObject({ code: 'RATE_LIMIT' });
+    expect((await connection(testEnv))?.throttle_until).toBe(NOW + 300_000);
+  });
+
+  it('does not carry a delayed refresh pause into a newly selected practice', async () => {
+    const testEnv = bindings();
+    await connect(testEnv);
+    await env.DB.prepare('UPDATE xpm_read_connection SET expires_at=? WHERE id=1').bind(NOW).run();
+    const entered = deferred<void>(),
+      release = deferred<Response>();
+    const refresh = accessToken(
+      testEnv,
+      vi.fn(async () => {
+        entered.resolve();
+        return release.promise;
+      }),
+      NOW,
+    );
+    const rejected = expect(refresh).rejects.toMatchObject({ code: 'RATE_LIMIT' });
+    await entered.promise;
+    await disconnect(testEnv, admin, NOW);
+    await connect(testEnv, provider(), SECOND_PRACTICE, NOW);
+    release.resolve(json({}, 429, { 'Retry-After': '600' }));
+    await rejected;
+    expect(await connection(testEnv)).toMatchObject({
+      connected: 1,
+      tenant_id: SECOND_PRACTICE,
+      throttle_until: 0,
+      refresh_lease_token: null,
+    });
+  });
+
   it('permits one refresh and preserves a verified grant when the refresh response omits scope', async () => {
     const testEnv = bindings();
     await connect(testEnv);
