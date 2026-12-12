@@ -5,6 +5,8 @@ export interface CatalogueAuth {
   readonly connectionId: string;
   readonly connectionRevision: number;
   readonly scopes: readonly string[];
+  /** Explicit server-side runtime grant; the default retains the narrow read-proof policy. */
+  readonly scopeProfile?: 'read' | 'runtime';
 }
 
 export interface CatalogueLimits {

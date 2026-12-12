@@ -1,6 +1,7 @@
 import { sha256 } from './crypto';
 import { projectPages, xeroRequest } from './api';
 import { audit, connection } from './oauth';
+import { catalogueSource, requireLegacyCatalogueSource } from '../xpm-catalogue/source';
 import {
   requireId,
   requireReviewer,
@@ -113,6 +114,7 @@ export async function quarantineExpiredUploadLeases(
 }
 
 export async function claimUpload(env: XeroEnv, now = Date.now()): Promise<UploadRow | null> {
+  if ((await catalogueSource(env.DB)).source !== 'legacy') return null;
   const current = await connection(env.DB);
   if (!current?.connected || current.paused) return null;
   await quarantineExpiredUploadLeases(env.DB, now);
@@ -127,6 +129,7 @@ export async function claimUpload(env: XeroEnv, now = Date.now()): Promise<Uploa
          JOIN xero_projects_approvals a
            ON a.id=o.approval_id AND a.state='approved'
          WHERE o.tenant_id=? AND o.state IN ('queued','retry_wait')
+           AND EXISTS(SELECT 1 FROM xpm_catalogue_control WHERE id=1 AND source='legacy')
            AND o.next_attempt_at<=? AND o.lease_until<=?
          ORDER BY o.created_at,o.id LIMIT 1
        )
@@ -148,6 +151,7 @@ async function renewUploadLease(db: D1Database, row: UploadRow, now: number): Pr
       `UPDATE xero_projects_upload_outbox
        SET lease_until=?,updated_at=?
        WHERE id=? AND state='leased' AND lease_token=? AND lease_until>?
+         AND EXISTS(SELECT 1 FROM xpm_catalogue_control WHERE id=1 AND source='legacy')
        RETURNING id`,
     )
     .bind(now + LEASE_MS, now, row.id, row.lease_token, now)
@@ -723,6 +727,7 @@ export async function processUploadBatch(
   fetcher: typeof fetch = fetch,
   now = Date.now(),
 ): Promise<{ processed: number; states: Record<string, number> }> {
+  await requireLegacyCatalogueSource(env.DB);
   const boundedLimit = Math.max(1, Math.min(25, Math.floor(limit)));
   const wallStartedAt = Date.now();
   const states: Record<string, number> = {};
@@ -747,6 +752,7 @@ export async function reconcileUpload(
   fetcher: typeof fetch = fetch,
 ): Promise<void> {
   requireReviewer(actor, env);
+  if (input.outcome === 'not_found') await requireLegacyCatalogueSource(env.DB);
   const outboxId = requireId(outboxIdInput, 'outbox item');
   const current = await env.DB.prepare(
     `SELECT * FROM xero_projects_upload_outbox

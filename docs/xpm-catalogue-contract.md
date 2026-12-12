@@ -1,6 +1,6 @@
 # XPM catalogue foundation
 
-This module fetches and validates a complete **in-memory snapshot of two limited endpoint scopes**. It has no routes, database writes, scheduler, catalogue promotion or production enablement. It does not change the existing counts-only read proof. Tests use synthetic responses; live response shape and coverage remain to be verified.
+The `catalogue.ts` transport fetches and validates a complete **in-memory snapshot of two limited endpoint scopes**. It has no database writes, scheduler or promotion behavior. The separate [runtime workflow](xpm-catalogue-runtime.md) stages and reviews this result before an explicitly gated catalogue promotion. The existing counts-only read proof remains separate. Tests use synthetic responses; live response shape and coverage remain to be verified.
 
 ## Request and identity contract
 
