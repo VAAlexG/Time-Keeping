@@ -110,7 +110,7 @@ export async function runReadProof(
       'Use the current server-confirmed practice and connection revision.',
       409,
     );
-  const auth = await accessToken(env, fetcher, now);
+  const auth = await accessToken(env, fetcher, clock);
   if (auth.tenantId !== tenantId || auth.connectionRevision !== input.expectedRevision)
     throw new XpmReadProblem(
       'CONNECTION_CHANGED',
