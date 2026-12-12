@@ -1,0 +1,458 @@
+import { env } from 'cloudflare:workers';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  accessToken,
+  beginConnection,
+  connection,
+  disconnect,
+  finishConnection,
+  selectPractice,
+  status,
+} from '../server/xpm/oauth';
+import { XPM_SCOPES, verifiedScopes, type XpmEnv } from '../server/xpm/types';
+import { verifiedScopes as verifiedReadScopes } from '../server/xpm-read/types';
+import { decrypt, sha256 } from '../server/xero/crypto';
+
+const NOW = Date.parse('2026-12-12T00:00:00Z');
+const ORIGIN = 'https://runtime.example.test';
+const CALLBACK = `${ORIGIN}/api/xpm/oauth/callback`;
+const TENANT = '10000000-0000-4000-8000-000000000021';
+const CONNECTION = '20000000-0000-4000-8000-000000000021';
+const actor = {
+  id: '30000000-0000-4000-8000-000000000021',
+  email: 'runtime-admin@example.test',
+  role: 'admin',
+};
+const key = btoa('01234567890123456789012345678901'); // Synthetic test key only.
+const runtime = (overrides: Partial<XpmEnv> = {}): XpmEnv => ({
+  DB: env.DB,
+  XPM_ENABLED: 'true',
+  XPM_CLIENT_ID: 'runtime-client-fixture',
+  XPM_CLIENT_SECRET: 'runtime-secret-fixture',
+  XPM_REDIRECT_URI: CALLBACK,
+  XPM_TOKEN_KEY: key,
+  ...overrides,
+});
+const json = (body: unknown) =>
+  new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
+function provider(scope = XPM_SCOPES.join(' '), tenantId = TENANT) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    expect(init?.redirect).toBe('error');
+    expect(init?.credentials).toBe('omit');
+    if (String(input) === 'https://identity.xero.com/connect/token')
+      return json({
+        access_token: 'runtime-access-fixture',
+        refresh_token: 'runtime-refresh-fixture',
+        token_type: 'Bearer',
+        expires_in: 1800,
+        scope,
+      });
+    if (String(input) === 'https://api.xero.com/connections')
+      return json([
+        {
+          id: CONNECTION,
+          tenantId,
+          tenantName: 'Runtime practice',
+          tenantType: 'PRACTICEMANAGER',
+        },
+        {
+          id: '20000000-0000-4000-8000-000000000022',
+          tenantId: '10000000-0000-4000-8000-000000000022',
+          tenantName: 'Other tenant type',
+          tenantType: 'PRACTICE',
+        },
+      ]);
+    throw new Error('Unexpected provider request');
+  });
+}
+async function pending(fetcher: typeof fetch = provider()) {
+  const start = await beginConnection(runtime(), actor, ORIGIN, NOW);
+  const authorization = new URL(start.authorisationUrl);
+  const callback = new URL(CALLBACK);
+  callback.search = new URLSearchParams({
+    state: authorization.searchParams.get('state')!,
+    code: 'runtime-code-fixture',
+  }).toString();
+  const result = await finishConnection(runtime(), actor, callback, fetcher, NOW);
+  return { authorization, callback, result };
+}
+
+beforeEach(async () => {
+  await env.DB.prepare(
+    "UPDATE xpm_catalogue_control SET source='legacy',tenant_id=NULL,generation=0,active_run_id=NULL WHERE id=1",
+  ).run();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM xpm_oauth_states'),
+    env.DB.prepare('DELETE FROM xpm_events'),
+    env.DB.prepare('DELETE FROM xpm_connection'),
+    env.DB.prepare('INSERT INTO xpm_connection(id) VALUES(1)'),
+  ]);
+});
+
+async function connect(fetcher: typeof fetch = provider(), tenantId = TENANT) {
+  const { result } = await pending(fetcher);
+  await selectPractice(
+    runtime(),
+    actor,
+    { pendingId: result.pendingId, tenantId, confirmation: tenantId },
+    NOW,
+  );
+  return (await connection(runtime()))!;
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+function tokenResponse(scope: string | undefined = XPM_SCOPES.join(' ')) {
+  return json({
+    access_token: 'rotated-runtime-access',
+    refresh_token: 'rotated-runtime-refresh',
+    token_type: 'Bearer',
+    expires_in: 1800,
+    ...(scope === undefined ? {} : { scope }),
+  });
+}
+
+describe('separate runtime Practice Manager consent', () => {
+  it('is disabled by default and does not interpret proof credentials as runtime configuration', async () => {
+    const disabled = { DB: env.DB };
+    expect(await status(disabled, actor, NOW)).toMatchObject({
+      enabled: false,
+      configured: false,
+      automaticWrites: false,
+    });
+    await expect(beginConnection(disabled, actor, ORIGIN, NOW)).rejects.toMatchObject({
+      code: 'DISABLED',
+    });
+    await expect(
+      beginConnection(runtime({ XPM_CLIENT_SECRET: undefined }), actor, ORIGIN, NOW),
+    ).rejects.toMatchObject({ code: 'CONFIGURATION' });
+  });
+
+  it('requests the explicit runtime grant while the original proof still rejects it', async () => {
+    const { authorization } = await pending();
+    expect(authorization.searchParams.get('redirect_uri')).toBe(CALLBACK);
+    expect(authorization.searchParams.get('scope')).toBe(XPM_SCOPES.join(' '));
+    expect(() => verifiedReadScopes(XPM_SCOPES.join(' '))).toThrow();
+    expect(() =>
+      verifiedScopes('offline_access practicemanager.client.read practicemanager.job.read'),
+    ).toThrow();
+    expect(() => verifiedScopes(`${XPM_SCOPES.join(' ')} practicemanager.read`)).toThrow();
+    expect(() => verifiedScopes(`${XPM_SCOPES.join(' ')} accounting.contacts.read`)).toThrow();
+  });
+
+  it('requires explicit practice confirmation and stores encrypted runtime tokens independently', async () => {
+    const proofBefore = await env.DB.prepare(
+      'SELECT * FROM xpm_read_connection WHERE id=1',
+    ).first();
+    const { result } = await pending();
+    expect(result.choices).toHaveLength(1);
+    expect((await connection(runtime()))?.connected).toBe(0);
+    await expect(
+      selectPractice(
+        runtime(),
+        actor,
+        { pendingId: result.pendingId, tenantId: TENANT, confirmation: CONNECTION },
+        NOW,
+      ),
+    ).rejects.toMatchObject({ code: 'CONFIRM_PRACTICE' });
+    await selectPractice(
+      runtime(),
+      actor,
+      { pendingId: result.pendingId, tenantId: TENANT, confirmation: TENANT },
+      NOW,
+    );
+    const selected = await connection(runtime());
+    expect(selected).toMatchObject({ connected: 1, tenant_id: TENANT, connection_id: CONNECTION });
+    expect(selected?.encrypted_tokens).not.toContain('runtime-access-fixture');
+    await expect(
+      decrypt(selected!.encrypted_tokens!, key, `timekeeper:xpm-read:tenant:${TENANT}:v1`),
+    ).rejects.toThrow();
+    expect(await env.DB.prepare('SELECT * FROM xpm_read_connection WHERE id=1').first()).toEqual(
+      proofBefore,
+    );
+    expect(await accessToken(runtime(), provider(), NOW)).toMatchObject({
+      tenantId: TENANT,
+      connectionId: CONNECTION,
+      scopes: expect.arrayContaining(['practicemanager.staff.read', 'practicemanager.time']),
+    });
+    expect(JSON.stringify(await status(runtime(), actor, NOW))).not.toMatch(
+      /runtime-access-fixture|runtime-refresh-fixture|encrypted_tokens/,
+    );
+  });
+
+  it('rejects used state and a narrowed or widened runtime grant', async () => {
+    const { callback } = await pending();
+    const retry = provider();
+    await expect(finishConnection(runtime(), actor, callback, retry, NOW)).rejects.toMatchObject({
+      code: 'OAUTH_STATE',
+    });
+    expect(retry).not.toHaveBeenCalled();
+    await expect(
+      pending(provider('offline_access practicemanager.client.read practicemanager.job.read')),
+    ).rejects.toMatchObject({ code: 'SCOPE' });
+    await expect(pending(provider(`${XPM_SCOPES.join(' ')} projects`))).rejects.toMatchObject({
+      code: 'SCOPE',
+    });
+  });
+
+  it('clears only runtime credentials on disconnect and invalidates pending authorisations', async () => {
+    const { result } = await pending();
+    await selectPractice(
+      runtime(),
+      actor,
+      { pendingId: result.pendingId, tenantId: TENANT, confirmation: TENANT },
+      NOW,
+    );
+    const before = (await connection(runtime()))!.connection_revision;
+    const another = await pending();
+    expect(await disconnect(runtime(), actor, NOW)).toEqual({
+      disconnected: true,
+      remoteConsentRevoked: false,
+    });
+    expect(await connection(runtime())).toMatchObject({
+      connected: 0,
+      encrypted_tokens: null,
+      connection_revision: before + 1,
+    });
+    await expect(
+      selectPractice(
+        runtime(),
+        actor,
+        { pendingId: another.result.pendingId, tenantId: TENANT, confirmation: TENANT },
+        NOW,
+      ),
+    ).rejects.toMatchObject({ code: 'PENDING_SELECTION' });
+  });
+
+  it('binds hashed one-use runtime state to the exact actor, callback and expiry', async () => {
+    const start = new URL((await beginConnection(runtime(), actor, ORIGIN, NOW)).authorisationUrl);
+    const state = start.searchParams.get('state')!;
+    expect(await env.DB.prepare('SELECT state_hash FROM xpm_oauth_states').first()).toEqual({
+      state_hash: await sha256(state),
+    });
+    const callback = new URL(`${CALLBACK}?state=${state}&code=synthetic-code`),
+      fetcher = provider();
+    for (const changed of [
+      { ...actor, id: crypto.randomUUID() },
+      { ...actor, email: 'other-admin@example.test' },
+    ])
+      await expect(
+        finishConnection(runtime(), changed, callback, fetcher, NOW),
+      ).rejects.toMatchObject({ code: 'OAUTH_STATE' });
+    await expect(
+      finishConnection(
+        runtime(),
+        actor,
+        new URL(`https://other.example.test${callback.pathname}${callback.search}`),
+        fetcher,
+        NOW,
+      ),
+    ).rejects.toMatchObject({ code: 'OAUTH_STATE' });
+    await expect(
+      finishConnection(runtime(), actor, callback, fetcher, NOW + 600000),
+    ).rejects.toMatchObject({ code: 'OAUTH_STATE' });
+    expect(fetcher).not.toHaveBeenCalled();
+    await finishConnection(runtime(), actor, callback, fetcher, NOW);
+    await expect(finishConnection(runtime(), actor, callback, fetcher, NOW)).rejects.toMatchObject({
+      code: 'OAUTH_STATE',
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('allows exactly one simultaneous practice confirmation and rejects a replaced pending choice', async () => {
+    const first = await pending(),
+      second = await pending();
+    await env.DB.prepare('DELETE FROM xpm_transaction_guard').run();
+    const selections = await Promise.allSettled(
+      [first, second].map(({ result }) =>
+        selectPractice(
+          runtime(),
+          actor,
+          { pendingId: result.pendingId, tenantId: TENANT, confirmation: TENANT },
+          NOW,
+        ),
+      ),
+    );
+    expect(selections.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect((await connection(runtime()))?.connection_revision).toBe(1);
+    await expect(
+      selectPractice(
+        runtime(),
+        actor,
+        { pendingId: first.result.pendingId, tenantId: TENANT, confirmation: TENANT },
+        NOW,
+      ),
+    ).rejects.toMatchObject({ code: 'PENDING_SELECTION' });
+    expect(await env.DB.prepare('SELECT asserted FROM xpm_transaction_guard').first()).toEqual({
+      asserted: 1,
+    });
+  });
+
+  it('pins runtime practice selection to the active catalogue tenant', async () => {
+    const other = '10000000-0000-4000-8000-000000000029';
+    const { result } = await pending(provider(XPM_SCOPES.join(' '), other));
+    await env.DB.prepare("UPDATE xpm_catalogue_control SET source='xpm',tenant_id=? WHERE id=1")
+      .bind(TENANT)
+      .run();
+    await expect(
+      selectPractice(
+        runtime(),
+        actor,
+        { pendingId: result.pendingId, tenantId: other, confirmation: other },
+        NOW,
+      ),
+    ).rejects.toMatchObject({ code: 'CATALOGUE_PRACTICE' });
+    expect((await connection(runtime()))?.connected).toBe(0);
+    await connect();
+    expect((await connection(runtime()))?.tenant_id).toBe(TENANT);
+  });
+});
+
+describe('runtime token rotation and persisted backoff', () => {
+  it('permits one refresh and preserves the verified grant if refresh omits scope', async () => {
+    await connect();
+    await env.DB.prepare('UPDATE xpm_connection SET expires_at=? WHERE id=1').bind(NOW).run();
+    const entered = deferred<void>(),
+      release = deferred<Response>();
+    const fetcher = vi.fn(async () => {
+      entered.resolve();
+      return release.promise;
+    });
+    const first = accessToken(runtime(), fetcher, NOW);
+    await entered.promise;
+    await expect(accessToken(runtime(), fetcher, NOW)).rejects.toMatchObject({
+      code: 'REFRESH_BUSY',
+    });
+    release.resolve(
+      json({
+        access_token: 'rotated-runtime-access',
+        refresh_token: 'rotated-runtime-refresh',
+        token_type: 'Bearer',
+        expires_in: 1800,
+      }),
+    );
+    expect(await first).toMatchObject({
+      token: 'rotated-runtime-access',
+      tokenRevision: 2,
+      scopeEvidence: 'unchanged_refresh_grant',
+      scopes: expect.arrayContaining(['practicemanager.staff.read', 'practicemanager.time']),
+    });
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect((await connection(runtime()))?.refresh_lease_token).toBeNull();
+  });
+
+  it('does not restore credentials if a disconnect races a successful refresh', async () => {
+    await connect();
+    await env.DB.prepare('UPDATE xpm_connection SET expires_at=? WHERE id=1').bind(NOW).run();
+    const entered = deferred<void>(),
+      release = deferred<Response>();
+    const refreshing = accessToken(
+      runtime(),
+      vi.fn(async () => {
+        entered.resolve();
+        return release.promise;
+      }),
+      NOW,
+    );
+    const rejected = expect(refreshing).rejects.toMatchObject({ code: 'CONNECTION_CHANGED' });
+    await entered.promise;
+    await disconnect(runtime(), actor, NOW);
+    release.resolve(tokenResponse());
+    await rejected;
+    expect(await connection(runtime())).toMatchObject({
+      connected: 0,
+      encrypted_tokens: null,
+      refresh_lease_token: null,
+    });
+  });
+
+  it('persists Retry-After against response time and makes no retry during the pause', async () => {
+    const original = await connect();
+    await env.DB.prepare('UPDATE xpm_connection SET expires_at=? WHERE id=1').bind(NOW).run();
+    let clock = NOW;
+    const fetcher = vi.fn(async () => {
+      clock += 12000;
+      return new Response('{}', { status: 429, headers: { 'Retry-After': '120' } });
+    });
+    await expect(accessToken(runtime(), fetcher, () => clock)).rejects.toMatchObject({
+      code: 'RATE_LIMIT',
+      retryAfterSeconds: 120,
+    });
+    expect(await connection(runtime())).toMatchObject({
+      throttle_until: NOW + 132000,
+      encrypted_tokens: original.encrypted_tokens,
+      reconnect_required: 0,
+      refresh_lease_token: null,
+    });
+    await expect(accessToken(runtime(), fetcher, NOW + 131000)).rejects.toMatchObject({
+      code: 'RATE_LIMIT',
+      retryAfterSeconds: 1,
+    });
+    expect(fetcher).toHaveBeenCalledOnce();
+    const retry = provider();
+    expect(await accessToken(runtime(), retry, NOW + 132000)).toMatchObject({
+      tokenRevision: original.token_revision + 1,
+    });
+    expect(retry).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a longer concurrent runtime pause when the token endpoint asks for less time', async () => {
+    await connect();
+    await env.DB.prepare('UPDATE xpm_connection SET expires_at=? WHERE id=1').bind(NOW).run();
+    const fetcher = vi.fn(async () => {
+      await env.DB.prepare('UPDATE xpm_connection SET throttle_until=? WHERE id=1')
+        .bind(NOW + 300000)
+        .run();
+      return new Response('{}', { status: 429, headers: { 'Retry-After': '30' } });
+    });
+    await expect(accessToken(runtime(), fetcher, NOW)).rejects.toMatchObject({
+      code: 'RATE_LIMIT',
+    });
+    expect((await connection(runtime()))?.throttle_until).toBe(NOW + 300000);
+  });
+
+  it('does not apply a delayed 429 or credentials to a reconnected practice revision', async () => {
+    await connect();
+    await env.DB.prepare('UPDATE xpm_connection SET expires_at=? WHERE id=1').bind(NOW).run();
+    const entered = deferred<void>(),
+      release = deferred<Response>();
+    const refreshing = accessToken(
+      runtime(),
+      vi.fn(async () => {
+        entered.resolve();
+        return release.promise;
+      }),
+      NOW,
+    );
+    const rejected = expect(refreshing).rejects.toMatchObject({ code: 'RATE_LIMIT' });
+    await entered.promise;
+    await disconnect(runtime(), actor, NOW);
+    const replacement = await connect();
+    release.resolve(new Response('{}', { status: 429, headers: { 'Retry-After': '600' } }));
+    await rejected;
+    expect(await connection(runtime())).toMatchObject({
+      connected: 1,
+      connection_revision: replacement.connection_revision,
+      encrypted_tokens: replacement.encrypted_tokens,
+      throttle_until: 0,
+      refresh_lease_token: null,
+    });
+  });
+
+  it('invalidates a runtime refresh that widens its grant', async () => {
+    await connect();
+    await env.DB.prepare('UPDATE xpm_connection SET expires_at=? WHERE id=1').bind(NOW).run();
+    await expect(
+      accessToken(
+        runtime(),
+        vi.fn(async () => tokenResponse(`${XPM_SCOPES.join(' ')} accounting.contacts`)),
+        NOW,
+      ),
+    ).rejects.toMatchObject({ code: 'SCOPE' });
+    expect((await connection(runtime()))?.reconnect_required).toBe(1);
+  });
+});

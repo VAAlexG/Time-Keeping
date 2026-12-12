@@ -79,6 +79,9 @@ export interface InternalActivity {
   active: boolean;
 }
 export interface Catalog {
+  source?: 'legacy' | 'xpm';
+  generation?: number;
+  tenantId?: string;
   clients: Client[];
   jobs: Job[];
   internalActivities: InternalActivity[];

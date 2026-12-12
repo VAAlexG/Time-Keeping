@@ -1,5 +1,6 @@
 import { boundedJson, requireSuccess, send } from '../xpm-read/http';
 import { record, requireUuid, verifiedScopes, XpmReadProblem } from '../xpm-read/types';
+import { verifiedScopes as verifiedRuntimeScopes } from '../xpm/types';
 import type {
   CatalogueAuth,
   CatalogueClient,
@@ -191,6 +192,9 @@ function authFrom(input: CatalogueAuth): CatalogueAuth {
     !/^[a-z0-9._~+/-]+=*$/i.test(input.token) ||
     !Number.isSafeInteger(input.connectionRevision) ||
     input.connectionRevision < 1 ||
+    (input.scopeProfile !== undefined &&
+      input.scopeProfile !== 'read' &&
+      input.scopeProfile !== 'runtime') ||
     !Array.isArray(input.scopes) ||
     input.scopes.some((scope) => typeof scope !== 'string' || /\s/.test(scope))
   )
@@ -198,7 +202,9 @@ function authFrom(input: CatalogueAuth): CatalogueAuth {
       'CATALOGUE_AUTH',
       'A validated server-side XPM read connection is required.',
     );
-  const scopes = verifiedScopes(input.scopes.join(' '));
+  const scopes = (input.scopeProfile === 'runtime' ? verifiedRuntimeScopes : verifiedScopes)(
+    input.scopes.join(' '),
+  );
   return {
     token: input.token,
     tenantId: requireUuid(input.tenantId),
@@ -213,6 +219,9 @@ interface Options {
   clock?: () => number;
   /** Limits may be reduced; only pageSize may increase, to XPM's documented maximum of 500. */
   limits?: Partial<CatalogueLimits>;
+  /** Internal orchestration hooks. They cannot change URLs, methods or projections. */
+  beforeRequest?: () => Promise<void>;
+  afterResponse?: (response: Response) => Promise<void>;
 }
 
 /**
@@ -232,6 +241,7 @@ export async function fetchXpmCatalogue(
   let requests = 0;
   let responseBytes = 0;
   async function get(url: string): Promise<unknown> {
+    await options.beforeRequest?.();
     requests++;
     const response = await send(fetcher, url, {
       method: 'GET',
@@ -243,6 +253,7 @@ export async function fetchXpmCatalogue(
       },
     });
     try {
+      await options.afterResponse?.(response);
       // Sample at receipt; Retry-After HTTP dates must not use a stale collection-start time.
       requireSuccess(response, clock());
     } catch (error) {

@@ -1,6 +1,7 @@
 import { catalogueIsStale } from './catalog';
 import { audit, connection } from './oauth';
 import { sha256 } from './crypto';
+import { requireLegacyCatalogueSource } from '../xpm-catalogue/source';
 import {
   requireId,
   requireReviewer,
@@ -871,6 +872,7 @@ export async function approveReview(
   now = Date.now(),
 ): Promise<{ approvalId: string; itemCount: number; previewHash: string }> {
   requireReviewer(actor, env);
+  await requireLegacyCatalogueSource(env.DB);
   const preview = await previewReview(env, actor, input.entryIds, now);
   if (!preview.ready) {
     throw new XeroProblem(

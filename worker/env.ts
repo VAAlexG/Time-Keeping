@@ -27,6 +27,13 @@ export interface Env {
   XPM_READ_CLIENT_SECRET?: string;
   XPM_READ_REDIRECT_URI?: string;
   XPM_READ_TOKEN_KEY?: string;
+  XPM_ENABLED?: string;
+  XPM_CLIENT_ID?: string;
+  XPM_CLIENT_SECRET?: string;
+  XPM_REDIRECT_URI?: string;
+  XPM_TOKEN_KEY?: string;
+  XPM_CATALOGUE_ENABLED?: string;
+  XPM_TIME_ENABLED?: string;
   RUNNING_TIMER_ALERT_HOURS?: string;
   LONG_ENTRY_ALERT_HOURS?: string;
 }

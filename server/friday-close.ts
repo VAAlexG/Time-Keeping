@@ -2,6 +2,7 @@ import { DateTime } from 'luxon';
 
 import { saveCloseReportVersion, sha256Hex, type SavedCloseReport } from './close-report';
 import { BRISBANE_ZONE, fridayCloseRange, fridayCutoffsBetween, latestFridayCutoff } from './time';
+import { lockedEntryTimeCorrection } from './xpm-time/correction';
 
 const WEEK_MS = 7 * 24 * 60 * 60_000;
 const MIN_REASON_LENGTH = 5;
@@ -1242,6 +1243,8 @@ export async function correctLockedEntry(input: {
   patch: LockedEntryCorrectionPatch;
   /** A server-validated replacement, null to clear, undefined to preserve unless classification changed. */
   xeroSelection?: LockedCorrectionXeroSelection | null;
+  /** Captured before reading replacement catalogue snapshots; checked atomically with the correction. */
+  classificationGuard?: D1PreparedStatement;
   reportRecipients: string[];
   now?: Date;
 }): Promise<{
@@ -1377,6 +1380,15 @@ export async function correctLockedEntry(input: {
   const beforeJson = JSON.stringify(before);
   const afterJson = JSON.stringify(after);
   const lineageDurationChanged = after.end_at - after.start_at !== before.end_at - before.start_at;
+  const xpmCorrection = lockedEntryTimeCorrection(input.db, {
+    entryId: before.id,
+    expectedRevision: before.revision,
+    correctionId,
+    actorUserId: input.actorUserId,
+    reason,
+    lineageDurationChanged,
+    now: timestamp,
+  });
   const affectedEntryIdsSql = `
     SELECT affected.id
     FROM time_entries affected
@@ -1518,6 +1530,8 @@ export async function correctLockedEntry(input: {
   }
   try {
     await input.db.batch([
+      ...xpmCorrection.guards,
+      ...(input.classificationGuard ? [input.classificationGuard] : []),
       input.db
         .prepare(
           `UPDATE close_transaction_guard
@@ -1603,6 +1617,7 @@ export async function correctLockedEntry(input: {
           before.id,
           toRevision,
         ),
+      ...xpmCorrection.writes,
       input.db
         .prepare(
           `UPDATE close_periods
