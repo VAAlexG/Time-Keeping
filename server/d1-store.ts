@@ -16,6 +16,7 @@ import type {
 } from './types';
 import { DateTime } from 'luxon';
 import { BRISBANE_ZONE, latestFridayCutoff } from './time';
+import { catalogueClassificationError, prepareCatalogueClassification } from './xpm/classification';
 
 interface ProjectRow {
   id: string;
@@ -669,6 +670,7 @@ export class D1TimeStore implements TimeStore {
         ? await this.openAmendmentForInterval(userId, startAt, endAt)
         : null;
     if (startAt.getTime() < lockCutoff && !amendment) throw new Error('LOCKED_PERIOD');
+    const catalogueGuard = await prepareCatalogueClassification(this.db, classification);
     const resolved = await this.resolveClassification(classification);
     const project = await this.getOrCreateProject(resolved.projectName);
     const id = crypto.randomUUID();
@@ -722,6 +724,7 @@ export class D1TimeStore implements TimeStore {
           billable: resolved.billable,
         });
         await this.db.batch([
+          catalogueGuard,
           insert,
           this.db
             .prepare(
@@ -732,11 +735,11 @@ export class D1TimeStore implements TimeStore {
             .bind(crypto.randomUUID(), amendment.id, userId, id, details, timestamp),
         ]);
       } else {
-        await insert.run();
+        await this.db.batch([catalogueGuard, insert]);
       }
     } catch (error) {
       if (!endAt && (await this.getActiveEntry(userId))) throw new Error('ACTIVE_TIMER_EXISTS');
-      throw error;
+      catalogueClassificationError(error);
     }
     return (await this.getEntry(id, userId))!;
   }
@@ -805,8 +808,35 @@ export class D1TimeStore implements TimeStore {
       ? await this.openAmendmentForEntry(userId, id, input.startAt, input.endAt)
       : null;
     if (existing.lockedAt || (historic && !amendment)) throw new Error('LOCKED_ENTRY');
-    const resolved = await this.resolveClassification(input);
-    const project = await this.getOrCreateProject(resolved.projectName);
+    const unchangedClassification =
+      existing.workType === input.workType &&
+      (input.workType === 'client'
+        ? existing.clientId === input.clientId && existing.jobId === (input.jobId ?? null)
+        : existing.internalActivityId === input.internalActivityId);
+    const catalogueGuard = unchangedClassification
+      ? null
+      : await prepareCatalogueClassification(this.db, input);
+    // Editing notes or times must not rewrite the historical catalogue snapshots.
+    const resolved: ResolvedClassification = unchangedClassification
+      ? {
+          projectName: existing.projectName,
+          workType: input.workType,
+          clientId: existing.clientId,
+          jobId: existing.jobId,
+          internalActivityId: existing.internalActivityId,
+          billable: input.workType === 'client' ? input.billable : false,
+          clientName: existing.clientName,
+          clientExternalId: existing.clientExternalId,
+          clientCode: existing.clientCode,
+          jobName: existing.jobName,
+          jobExternalId: existing.jobExternalId,
+          jobCode: existing.jobCode,
+          activityName: existing.activityName,
+        }
+      : await this.resolveClassification(input);
+    const project = unchangedClassification
+      ? { id: existing.projectId }
+      : await this.getOrCreateProject(resolved.projectName);
     const timestamp = this.now().getTime();
     const expectedRevision = amendment
       ? (input.expectedRevision ?? existing.revision)
@@ -864,31 +894,36 @@ export class D1TimeStore implements TimeStore {
           clientDescription: (input.clientDescription ?? '').trim(),
         },
       });
-      const results = await this.db.batch([
-        this.db
-          .prepare(
-            `INSERT INTO close_amendment_audit
+      const results = await this.db
+        .batch([
+          ...(catalogueGuard ? [catalogueGuard] : []),
+          this.db
+            .prepare(
+              `INSERT INTO close_amendment_audit
              (id, window_id, actor_user_id, action, entry_id, details_json, created_at)
              SELECT ?, amendment_window_id, ?, 'draft.updated', id, ?, ?
              FROM time_entries
              WHERE id = ? AND user_id = ? AND amendment_window_id = ?
                AND locked_at IS NULL AND revision = ?`,
-          )
-          .bind(
-            crypto.randomUUID(),
-            userId,
-            details,
-            timestamp,
-            id,
-            userId,
-            amendment.id,
-            expectedRevision!,
-          ),
-        update,
-      ]);
-      result = results[1];
+            )
+            .bind(
+              crypto.randomUUID(),
+              userId,
+              details,
+              timestamp,
+              id,
+              userId,
+              amendment.id,
+              expectedRevision!,
+            ),
+          update,
+        ])
+        .catch(catalogueClassificationError);
+      result = results.at(-1)!;
     } else {
-      result = await update.run();
+      result = catalogueGuard
+        ? (await this.db.batch([catalogueGuard, update]).catch(catalogueClassificationError))[1]
+        : await update.run();
     }
     if (amendment && !result.meta.changes) throw new Error('ENTRY_REVISION_CONFLICT');
     return result.meta.changes ? this.getEntry(id, userId) : null;

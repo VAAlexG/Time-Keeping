@@ -76,6 +76,14 @@ import {
 } from './access';
 import { csrfToken, validCsrf } from './csrf';
 import type { Env } from './env';
+import { xpmReadRoutes } from './xpm-read-routes';
+import { xpmRoutes } from './xpm-routes';
+import { xpmCatalogueRoutes } from './xpm-catalogue-routes';
+import { xpmTimeRoutes } from './xpm-time-routes';
+import { getXpmCatalogueSelection } from '../server/xpm-catalogue/selection';
+import { catalogueSource, requireLegacyCatalogueSource } from '../server/xpm-catalogue/source';
+import { prepareCatalogueClassification } from '../server/xpm/classification';
+import { XpmProblem } from '../server/xpm/types';
 import {
   billingReviewData,
   billingReviewPreview,
@@ -198,6 +206,17 @@ function classification(input: z.infer<typeof workSchema>): WorkClassificationIn
       }
     : { workType: 'internal', internalActivityId: input.internalActivityId, billable: false };
 }
+async function selectableCatalog(env: Env, input: { search?: string; clientId?: string } = {}) {
+  const store = new D1TimeStore(env.DB);
+  const current = await getXpmCatalogueSelection(env.DB, input);
+  const internalActivities = await store.listInternalActivities(true);
+  if (current) return { ...current, internalActivities };
+  const [clients, jobs] = await Promise.all([
+    store.listClients({ activeOnly: true, search: input.search }),
+    store.listJobs(input.clientId, true),
+  ]);
+  return { source: 'legacy' as const, clients, jobs, internalActivities };
+}
 function parseCompletedEntry(input: z.infer<typeof entrySchema>) {
   const startAt = parseLocalDateTime(
     'startLocal' in input ? input.startLocal : `${input.workDate}T${input.startTime}`,
@@ -302,7 +321,7 @@ function requireReportAccess(context: Context<AppContext>): Response | undefined
     return context.json({ error: 'Report access is required.' }, 403);
 }
 function projectFailure(context: Context<AppContext>, error: unknown): Response {
-  if (error instanceof XeroProblem) {
+  if (error instanceof XeroProblem || error instanceof XpmProblem) {
     if (error.retryAfterSeconds > 0) context.header('Retry-After', String(error.retryAfterSeconds));
     context.status(error.status as 400);
     return context.json({ error: error.message, code: error.code });
@@ -359,6 +378,7 @@ async function saveRequestedProjectSelection(
 async function validateRequestedProjectSelection(context: Context<AppContext>, input: unknown) {
   const work = workSchema.parse(input);
   if (work.workType !== 'client' || !work.xeroProjectId || !work.xeroTaskId) return null;
+  await requireLegacyCatalogueSource(context.env.DB);
   if (context.env.XERO_ENABLED !== 'true') return null;
   const current = await xeroProjectsConnection(context.env.DB);
   if (!current?.connected) return null;
@@ -456,9 +476,37 @@ function totals(entries: TimeEntry[], from: Date, to: Date, now = new Date()) {
   };
 }
 
-export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdentity) {
+export function createApp(
+  identityVerifier: IdentityVerifier = verifyAccessIdentity,
+  options: { xpmReadOnly?: boolean } = {},
+) {
   const app = new Hono<AppContext>();
   app.use('*', secureHeaders());
+  if (options.xpmReadOnly) {
+    const allowedRequests = new Set([
+      'GET /api/session',
+      'GET /api/health',
+      'GET /api/xpm-read/status',
+      'POST /api/xpm-read/oauth/start',
+      'GET /api/xpm-read/oauth/callback',
+      'POST /api/xpm-read/practice',
+      'POST /api/xpm-read/proof',
+      'POST /api/xpm-read/disconnect',
+    ]);
+    app.use('/api/*', async (context, next) => {
+      if (!allowedRequests.has(`${context.req.method} ${context.req.path}`)) {
+        context.header('Cache-Control', 'no-store');
+        return context.json(
+          {
+            error: 'This test deployment only supports Practice Manager connection checks.',
+            code: 'TEST_ROUTE_DISABLED',
+          },
+          404,
+        );
+      }
+      await next();
+    });
+  }
   app.use('/api/*', bodyLimit({ maxSize: 1024 * 1024 }));
   app.use('/api/*', async (context, next) => {
     context.header('Cache-Control', 'no-store');
@@ -498,6 +546,11 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
     await next();
   });
 
+  app.route('/api/xpm-read', xpmReadRoutes());
+  app.route('/api/xpm', xpmRoutes());
+  app.route('/api/xpm-catalogue', xpmCatalogueRoutes());
+  app.route('/api/xpm-time', xpmTimeRoutes());
+
   app.get('/api/health', async (context) => {
     await context.env.DB.prepare('SELECT 1').first();
     return context.json({
@@ -511,15 +564,16 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
     const actor = context.get('actor');
     return context.json({
       authenticated: true,
+      deploymentMode: options.xpmReadOnly ? 'xpm-read-test' : 'standard',
       csrfToken: csrfToken(context),
       user: {
         id: actor.id,
         email: actor.email,
         displayName: actor.displayName,
         role: actor.role,
-        canViewReports: canViewReports(actor, context.env),
-        canManageSchedule: canManageSchedule(actor),
-        canReviewBilling: canReviewBilling(actor, context.env),
+        canViewReports: !options.xpmReadOnly && canViewReports(actor, context.env),
+        canManageSchedule: !options.xpmReadOnly && canManageSchedule(actor),
+        canReviewBilling: !options.xpmReadOnly && canReviewBilling(actor, context.env),
       },
       logoutUrl: '/cdn-cgi/access/logout',
     });
@@ -608,17 +662,11 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
     }
   });
   app.get('/api/catalog', async (context) => {
-    const store = new D1TimeStore(context.env.DB);
     const search = context.req.query('search')?.slice(0, 100);
     const clientId = context.req.query('clientId');
     if (clientId && !idSchema.safeParse(clientId).success)
       return context.json({ error: 'Invalid client.' }, 400);
-    const [clients, jobs, internalActivities] = await Promise.all([
-      store.listClients({ activeOnly: true, search }),
-      store.listJobs(clientId, true),
-      store.listInternalActivities(true),
-    ]);
-    return context.json({ clients, jobs, internalActivities });
+    return context.json(await selectableCatalog(context.env, { search, clientId }));
   });
 
   app.get('/api/projects/catalog', async (context) => {
@@ -922,6 +970,7 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
   app.post('/api/projects/review/:entryId/approve', async (context) => {
     const denied = requireBillingReview(context);
     if (denied) return denied;
+    await requireLegacyCatalogueSource(context.env.DB);
     const entryId = idSchema.safeParse(context.req.param('entryId'));
     const parsed = z
       .object({
@@ -973,6 +1022,7 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
   app.post('/api/projects/outbox/process', async (context) => {
     const denied = requireAdmin(context);
     if (denied) return denied;
+    await requireLegacyCatalogueSource(context.env.DB);
     try {
       return context.json(await processUploadBatch(context.env, 10));
     } catch (error) {
@@ -999,6 +1049,7 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
         400,
       );
     try {
+      if (parsed.data.outcome === 'not_found') await requireLegacyCatalogueSource(context.env.DB);
       await reconcileUpload(
         context.env,
         xeroActor(context.get('actor')),
@@ -1028,18 +1079,15 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
     const localToday = brisbaneNow(current).toISODate()!;
     const todayRange = getDayRange(localToday);
     const week = getWeekRange(undefined, current);
-    const [active, todayEntries, weekEntries, clients, jobs, internalActivities] =
-      await Promise.all([
-        store.getActiveEntry(actor.id),
-        store.listEntries({ ...todayRange, userId: actor.id }),
-        store.listEntries({ from: week.from, to: week.to, userId: actor.id }),
-        store.listClients({ activeOnly: true }),
-        store.listJobs(undefined, true),
-        store.listInternalActivities(true),
-      ]);
+    const [active, todayEntries, weekEntries, catalog] = await Promise.all([
+      store.getActiveEntry(actor.id),
+      store.listEntries({ ...todayRange, userId: actor.id }),
+      store.listEntries({ from: week.from, to: week.to, userId: actor.id }),
+      selectableCatalog(context.env),
+    ]);
     return context.json({
       active: active ? { ...active, durationMs: durationMs(active, current) } : null,
-      catalog: { clients, jobs, internalActivities },
+      catalog,
       today: {
         date: localToday,
         entries: todayEntries,
@@ -1195,6 +1243,7 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
       }
       return context.json({ entry, xeroWarning }, 201);
     } catch (error) {
+      if (error instanceof XpmProblem) throw error;
       const message = classificationError(error) ?? (error instanceof Error ? error.message : null);
       if (message)
         return context.json(
@@ -1240,6 +1289,7 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
       }
       return context.json({ entry, xeroWarning });
     } catch (error) {
+      if (error instanceof XpmProblem) throw error;
       const message = classificationError(error) ?? (error instanceof Error ? error.message : null);
       if (message)
         return context.json(
@@ -1266,6 +1316,26 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
         400,
       );
     const completed = parseCompletedEntry(parsed.data);
+    const prior = await context.env.DB.prepare(
+      `SELECT work_type,client_id,job_id,internal_activity_id
+      FROM time_entries WHERE id=?`,
+    )
+      .bind(entryId.data)
+      .first<{
+        work_type: string;
+        client_id: string | null;
+        job_id: string | null;
+        internal_activity_id: string | null;
+      }>();
+    if (!prior) return context.json({ error: 'Locked entry not found.' }, 404);
+    const sameClassification =
+      prior.work_type === completed.workType &&
+      (completed.workType === 'client'
+        ? prior.client_id === completed.clientId && prior.job_id === (completed.jobId ?? null)
+        : prior.internal_activity_id === completed.internalActivityId);
+    const classificationGuard = sameClassification
+      ? undefined
+      : await prepareCatalogueClassification(context.env.DB, completed);
     const patch: Parameters<typeof correctLockedEntry>[0]['patch'] = {
       notes: completed.internalNote,
       clientDescription: completed.clientDescription,
@@ -1274,7 +1344,7 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
       billable: completed.billable,
       workType: completed.workType,
     };
-    if (completed.workType === 'client') {
+    if (completed.workType === 'client' && !sameClassification) {
       const client = await context.env.DB.prepare(
         `SELECT id, external_id, name, client_code, active FROM clients WHERE id = ?`,
       )
@@ -1324,7 +1394,7 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
           jobCode: null,
         });
       }
-    } else {
+    } else if (completed.workType === 'internal' && !sameClassification) {
       const activity = await context.env.DB.prepare(
         'SELECT id, name, active FROM internal_activities WHERE id = ?',
       )
@@ -1349,6 +1419,13 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
     let xeroSelection: Parameters<typeof correctLockedEntry>[0]['xeroSelection'];
     if (completed.workType !== 'client') {
       xeroSelection = null;
+    } else if (
+      sameClassification &&
+      !requestedSelection.data.xeroProjectId &&
+      (await catalogueSource(context.env.DB)).source === 'xpm'
+    ) {
+      // A historical Projects selection remains evidence even after catalogue cutover.
+      xeroSelection = undefined;
     } else if (requestedSelection.data.xeroProjectId && requestedSelection.data.xeroTaskId) {
       const currentConnection = await xeroProjectsConnection(context.env.DB);
       if (context.env.XERO_ENABLED === 'true' && currentConnection?.connected) {
@@ -1392,11 +1469,21 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
         reason: parsed.data.correctionReason,
         patch,
         xeroSelection,
+        classificationGuard,
         reportRecipients: reportRecipientList(context.env),
       });
       return context.json(result);
     } catch (error) {
       const raw = error instanceof Error ? error.message : 'Unable to correct locked time.';
+      if (raw.includes('asserted'))
+        return context.json(
+          {
+            error:
+              'The correction was blocked by a concurrent change or an unresolved XPM delivery. Refresh and reconcile any in-flight or uncertain delivery before trying again.',
+            code: 'CORRECTION_CONFLICT',
+          },
+          409,
+        );
       const message = raw.includes('AMENDMENT_CORRECTION_CONFLICT')
         ? 'A late-entry amendment window is active for this period. Finalize it before making a locked-entry correction.'
         : raw;
@@ -1517,23 +1604,27 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
     const denied = requireAdmin(context);
     if (denied) return denied;
     const store = new D1TimeStore(context.env.DB);
-    const [clients, jobs, internalActivities, latestSync] = await Promise.all([
+    const [clients, jobs, internalActivities, latestSync, catalogue] = await Promise.all([
       store.listClients(),
       store.listJobs(),
       store.listInternalActivities(),
       store.latestSync(),
+      catalogueSource(context.env.DB),
     ]);
     return context.json({
       clients,
       jobs,
       internalActivities,
       latestSync,
+      source: catalogue.source,
+      generation: catalogue.generation,
       fyiConfigured: Boolean(context.env.FYI_ACCESS_ID && context.env.FYI_ACCESS_SECRET),
     });
   });
   app.post('/api/admin/fyi-sync', async (context) => {
     const denied = requireAdmin(context);
     if (denied) return denied;
+    await requireLegacyCatalogueSource(context.env.DB);
     if (!context.env.FYI_ACCESS_ID || !context.env.FYI_ACCESS_SECRET)
       return context.json({ error: 'FYI integration credentials are not configured.' }, 503);
     const counts = await syncFromFyi(
@@ -1551,6 +1642,7 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
   app.post('/api/admin/catalog-import', async (context) => {
     const denied = requireAdmin(context);
     if (denied) return denied;
+    await requireLegacyCatalogueSource(context.env.DB);
     const csv = await context.req.text();
     if (!csv.trim()) return context.json({ error: 'Choose a non-empty CSV file.' }, 400);
     try {
@@ -1972,6 +2064,10 @@ export function createApp(identityVerifier: IdentityVerifier = verifyAccessIdent
   app.all('/api/*', (context) => context.json({ error: 'API route not found.' }, 404));
   app.all('*', (context) => context.env.ASSETS.fetch(context.req.raw));
   app.onError((error, context) => {
+    if (error instanceof XpmProblem) {
+      if (error.retryAfterSeconds) context.header('Retry-After', String(error.retryAfterSeconds));
+      return context.json({ error: error.message, code: error.code }, error.status as 400);
+    }
     console.error(
       JSON.stringify({
         event: 'worker_error',
@@ -2001,6 +2097,7 @@ export async function runScheduledReport(env: Env, scheduledTime = Date.now()) {
   });
 }
 export async function runScheduledFyiSync(env: Env) {
+  if ((await catalogueSource(env.DB)).source === 'xpm') return null;
   if (!env.FYI_ACCESS_ID || !env.FYI_ACCESS_SECRET) {
     console.warn(JSON.stringify({ event: 'fyi_sync_skipped', reason: 'not_configured' }));
     return null;
@@ -2073,6 +2170,8 @@ export async function runScheduledAmendmentRecovery(env: Env, scheduledTime = Da
 }
 export async function runScheduledXeroProjects(env: Env, scheduledTime = Date.now()) {
   if (env.XERO_ENABLED !== 'true') return { skipped: true as const, reason: 'disabled' as const };
+  if ((await catalogueSource(env.DB)).source === 'xpm')
+    return { skipped: true as const, reason: 'xpm_source' as const };
   const current = await xeroProjectsConnection(env.DB);
   if (!current?.connected) return { skipped: true as const, reason: 'disconnected' as const };
   if (current.paused) return { skipped: true as const, reason: 'paused' as const };
@@ -2099,6 +2198,8 @@ export async function runScheduledXeroProjects(env: Env, scheduledTime = Date.no
 }
 export async function runScheduledXeroCatalogue(env: Env, scheduledTime = Date.now()) {
   if (env.XERO_ENABLED !== 'true') return { skipped: true as const, reason: 'disabled' as const };
+  if ((await catalogueSource(env.DB)).source === 'xpm')
+    return { skipped: true as const, reason: 'xpm_source' as const };
   const current = await xeroProjectsConnection(env.DB);
   if (!current?.connected) return { skipped: true as const, reason: 'disconnected' as const };
   const result = await refreshCatalogue(

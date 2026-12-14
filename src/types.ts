@@ -79,6 +79,9 @@ export interface InternalActivity {
   active: boolean;
 }
 export interface Catalog {
+  source?: 'legacy' | 'xpm';
+  generation?: number;
+  tenantId?: string;
   clients: Client[];
   jobs: Job[];
   internalActivities: InternalActivity[];
@@ -159,6 +162,7 @@ export interface SignedInUser {
 }
 export interface SessionData {
   authenticated: true;
+  deploymentMode?: 'standard' | 'xpm-read-test';
   csrfToken: string;
   user: SignedInUser;
   logoutUrl: string;
