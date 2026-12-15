@@ -200,21 +200,24 @@ describe('separate runtime Practice Manager consent', () => {
     });
   });
 
-  it.each([
-    ['invalid_client', 'TOKEN_INVALID_CLIENT', 'token-invalid-client'],
-    ['invalid_grant', 'TOKEN_INVALID_GRANT', 'token-invalid-grant'],
-    ['unauthorized_client', 'TOKEN_UNAUTHORIZED_CLIENT', 'token-unauthorized-client'],
-    ['unsupported_grant_type', 'TOKEN_GRANT_TYPE', 'token-grant-type'],
-    ['unknown', 'RECONNECT', 'token-rejected'],
-  ])('classifies %s without reflecting provider text', async (rejection, code, outcome) => {
-    const body = JSON.stringify({ error: rejection, error_description: 'private' });
-    const fetcher = vi.fn(async () =>
-      new Response(body, { status: 400, headers: { 'Content-Type': 'application/json' } }),
-    );
-    await expect(pending(fetcher)).rejects.toMatchObject({ code });
-    expect(fetcher).toHaveBeenCalledOnce();
-    expect((await connection(runtime()))?.connected).toBe(0);
-    expect(runtimeCallbackOutcome(new XpmProblem(code, 'private'))).toBe(outcome);
+  it('classifies token rejection without exposing provider content', async () => {
+    const cases = [
+      ['invalid_client', 'TOKEN_INVALID_CLIENT', 'token-invalid-client'],
+      ['invalid_grant', 'TOKEN_INVALID_GRANT', 'token-invalid-grant'],
+      ['unauthorized_client', 'TOKEN_UNAUTHORIZED_CLIENT', 'token-unauthorized-client'],
+      ['unsupported_grant_type', 'TOKEN_GRANT_TYPE', 'token-grant-type'],
+      ['unknown', 'RECONNECT', 'token-rejected'],
+    ];
+    for (const [rejection, code, outcome] of cases) {
+      const body = JSON.stringify({ error: rejection, error_description: 'private' });
+      const fetcher = vi.fn(async () => {
+        return new Response(body, { status: 400, headers: { 'Content-Type': 'application/json' } });
+      });
+      await expect(pending(fetcher)).rejects.toMatchObject({ code });
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect((await connection(runtime()))?.connected).toBe(0);
+      expect(runtimeCallbackOutcome(new XpmProblem(code, 'private'))).toBe(outcome);
+    }
   });
 
   it('maps callback failures to fixed categories only', () => {
