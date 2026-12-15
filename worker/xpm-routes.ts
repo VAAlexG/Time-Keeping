@@ -8,11 +8,12 @@ import {
   selectPractice,
   status,
 } from '../server/xpm/oauth';
-import { XpmProblem } from '../server/xpm/types';
+import { XpmGrantScopeProblem, XpmProblem } from '../server/xpm/types';
 import type { Env } from './env';
 
 /** Only fixed diagnostic categories may appear in the browser return URL. */
 export function runtimeCallbackOutcome(error: unknown): string {
+  if (error instanceof XpmGrantScopeProblem) return error.outcome;
   const outcomes: Record<string, string> = {
     CONSENT_DECLINED: 'declined',
     OAUTH_STATE: 'expired',

@@ -8,6 +8,7 @@ import {
   requireUuid,
   verifiedScopes,
   XPM_SCOPES,
+  XpmGrantScopeProblem,
   XpmProblem,
   type PracticeChoice,
   type XpmConnection,
@@ -123,23 +124,28 @@ function tokenGrant(body: Record<string, unknown>, previous?: TokenSet) {
   } catch {
     // An explicit token-response scope can still establish the grant for an opaque token.
   }
-  const responseScopes = body.scope === undefined ? null : verifiedScopes(body.scope);
-  const claimScopes =
-    claim === undefined
-      ? null
-      : verifiedScopes(
-          typeof claim === 'string'
-            ? claim
-            : Array.isArray(claim) && claim.every((item) => typeof item === 'string')
-              ? claim.join(' ')
-              : null,
-        );
+  const claimValue =
+    claim === undefined || typeof claim === 'string'
+      ? claim
+      : Array.isArray(claim) && claim.every((item) => typeof item === 'string')
+        ? claim.join(' ')
+        : null;
+  let responseScopes: string[] | null;
+  let claimScopes: string[] | null;
+  try {
+    responseScopes = body.scope === undefined ? null : verifiedScopes(body.scope);
+    claimScopes = claimValue === undefined ? null : verifiedScopes(claimValue);
+  } catch (error) {
+    if (error instanceof XpmProblem && error.code === 'SCOPE')
+      throw new XpmGrantScopeProblem(body.scope, claimValue);
+    throw error;
+  }
   if (
     responseScopes &&
     claimScopes &&
     JSON.stringify(responseScopes) !== JSON.stringify(claimScopes)
   )
-    throw new XpmProblem('SCOPE', 'Xero returned inconsistent grant metadata.', 503);
+    throw new XpmGrantScopeProblem(body.scope, claimValue, true);
   const returnedScopes = responseScopes ?? claimScopes;
   if (previous && returnedScopes) {
     const previousScopes = verifiedScopes(previous.scope);
@@ -159,11 +165,7 @@ function tokenGrant(body: Record<string, unknown>, previous?: TokenSet) {
       scope: verifiedScopes(previous.scope).join(' '),
       scopeEvidence: 'unchanged_refresh_grant' as const,
     };
-  throw new XpmProblem(
-    'SCOPE',
-    'The initial XPM grant could not be verified from the token response.',
-    503,
-  );
+  throw new XpmGrantScopeProblem(body.scope, claimValue);
 }
 
 async function exchange(

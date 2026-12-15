@@ -229,6 +229,43 @@ describe('separate runtime Practice Manager consent', () => {
     });
   });
 
+  it('reports only fixed scope categories while rejecting an incorrect grant', async () => {
+    const cases = [
+      [`${XPM_SCOPES.join(' ')} projects`, 'scope-response-extra-projects-claim-absent'],
+      [
+        XPM_SCOPES.filter((scope) => scope !== 'offline_access').join(' '),
+        'scope-response-missing-offline-claim-absent',
+      ],
+      [`${XPM_SCOPES.join(' ')} private-sentinel`, 'scope-response-extra-other-claim-absent'],
+    ];
+    for (const [scope, outcome] of cases) {
+      const fetcher = provider(scope);
+      await expect(pending(fetcher)).rejects.toMatchObject({ code: 'SCOPE', outcome });
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect((await connection(runtime()))?.connected).toBe(0);
+    }
+  });
+
+  it('distinguishes inconsistent token metadata without accepting it', async () => {
+    const header = btoa(JSON.stringify({ alg: 'HS256' }));
+    const claims = btoa(JSON.stringify({ scope: XPM_SCOPES.filter((scope) => scope !== 'email') }));
+    const fetcher = vi.fn(async () =>
+      json({
+        access_token: `${header}.${claims.replace(/=+$/, '')}.fixture`,
+        refresh_token: 'synthetic-refresh',
+        token_type: 'Bearer',
+        expires_in: 1800,
+        scope: XPM_SCOPES.join(' '),
+      }),
+    );
+    await expect(pending(fetcher)).rejects.toMatchObject({
+      code: 'SCOPE',
+      outcome: 'scope-identity-mismatch',
+    });
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect((await connection(runtime()))?.connected).toBe(0);
+  });
+
   it('classifies token rejection without exposing provider content', async () => {
     const cases = [
       ['invalid_client', 'TOKEN_INVALID_CLIENT', 'token-invalid-client'],
