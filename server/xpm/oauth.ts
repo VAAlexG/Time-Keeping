@@ -191,15 +191,11 @@ async function exchange(
       if (record(rejection)) {
         switch (rejection.error) {
           case 'invalid_client':
-            throw new XpmProblem('TOKEN_INVALID_CLIENT', 'Xero rejected the app credentials.', 503);
+            throw new XpmProblem('TOKEN_INVALID_CLIENT', 'Xero rejected the credentials.', 503);
           case 'invalid_grant':
-            throw new XpmProblem('TOKEN_INVALID_GRANT', 'Xero rejected the authorisation code.', 503);
+            throw new XpmProblem('TOKEN_INVALID_GRANT', 'Xero rejected the code.', 503);
           case 'unauthorized_client':
-            throw new XpmProblem(
-              'TOKEN_UNAUTHORIZED_CLIENT',
-              'Xero rejected the app authorisation.',
-              503,
-            );
+            throw new XpmProblem('TOKEN_UNAUTHORIZED_CLIENT', 'Xero rejected the app.', 503);
           case 'unsupported_grant_type':
             throw new XpmProblem('TOKEN_GRANT_TYPE', 'Xero rejected the grant type.', 503);
         }

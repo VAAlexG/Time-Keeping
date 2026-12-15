@@ -205,36 +205,26 @@ describe('separate runtime Practice Manager consent', () => {
     ['invalid_grant', 'TOKEN_INVALID_GRANT', 'token-invalid-grant'],
     ['unauthorized_client', 'TOKEN_UNAUTHORIZED_CLIENT', 'token-unauthorized-client'],
     ['unsupported_grant_type', 'TOKEN_GRANT_TYPE', 'token-grant-type'],
-    ['unrecognised-provider-value', 'RECONNECT', 'token-rejected'],
-  ])(
-    'classifies token rejection %s without exposing provider content',
-    async (provider, code, outcome) => {
-      const fetcher = vi.fn(async () =>
-        new Response(
-          JSON.stringify({ error: provider, error_description: 'synthetic-private-value' }),
-          {
-            status: 400,
-            headers: { 'Content-Type': 'application/json' },
-          },
-        ),
-      );
-      await expect(pending(fetcher)).rejects.toMatchObject({ code });
-      expect(fetcher).toHaveBeenCalledOnce();
-      expect((await connection(runtime()))?.connected).toBe(0);
-      expect(runtimeCallbackOutcome(new XpmProblem(code, 'synthetic-private-value'))).toBe(outcome);
-    },
-  );
+    ['unknown', 'RECONNECT', 'token-rejected'],
+  ])('classifies %s without reflecting provider text', async (rejection, code, outcome) => {
+    const body = JSON.stringify({ error: rejection, error_description: 'private' });
+    const fetcher = vi.fn(async () =>
+      new Response(body, { status: 400, headers: { 'Content-Type': 'application/json' } }),
+    );
+    await expect(pending(fetcher)).rejects.toMatchObject({ code });
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect((await connection(runtime()))?.connected).toBe(0);
+    expect(runtimeCallbackOutcome(new XpmProblem(code, 'private'))).toBe(outcome);
+  });
 
-  it('uses fixed categories for callback failures and never reflects arbitrary error data', () => {
+  it('maps callback failures to fixed categories only', () => {
     expect(runtimeCallbackOutcome(new XpmProblem('CONNECTIONS', 'private'))).toBe(
       'connections-response',
     );
     expect(runtimeCallbackOutcome(new XpmProblem('NETWORK', 'private'))).toBe('provider-network');
     expect(runtimeCallbackOutcome(new XpmProblem('SCOPE', 'private'))).toBe('scope');
     expect(runtimeCallbackOutcome(new XpmProblem('constructor', 'private'))).toBe('internal');
-    expect(runtimeCallbackOutcome(new XpmProblem('unknown-private-value', 'private'))).toBe(
-      'internal',
-    );
+    expect(runtimeCallbackOutcome(new XpmProblem('unknown', 'private'))).toBe('internal');
     expect(runtimeCallbackOutcome(new Error('private'))).toBe('internal');
   });
 
