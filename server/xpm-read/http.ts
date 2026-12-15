@@ -69,8 +69,9 @@ export async function send(
     response.redirected ||
     response.type === 'opaqueredirect'
   ) {
-    if (response.body && !response.body.locked)
+    if (response.body && !response.body.locked) {
       await response.body.cancel().catch(() => undefined);
+    }
     throw new XpmReadProblem('XERO_HTTP', 'Xero returned an unexpected redirect.', 502);
   }
   return response;
