@@ -183,12 +183,34 @@ async function exchange(
     },
     body: data.toString(),
   });
-  if ([400, 401, 403].includes(response.status))
+  if ([400, 401, 403].includes(response.status)) {
+    // Classify only fixed OAuth error codes for the initial callback. Never expose
+    // provider descriptions, response bodies, tokens, authorization codes or credentials.
+    if (data.get('grant_type') === 'authorization_code') {
+      const rejection = await boundedJson(response, 4096).catch(() => null);
+      if (record(rejection)) {
+        switch (rejection.error) {
+          case 'invalid_client':
+            throw new XpmProblem('TOKEN_INVALID_CLIENT', 'Xero rejected the app credentials.', 503);
+          case 'invalid_grant':
+            throw new XpmProblem('TOKEN_INVALID_GRANT', 'Xero rejected the authorisation code.', 503);
+          case 'unauthorized_client':
+            throw new XpmProblem(
+              'TOKEN_UNAUTHORIZED_CLIENT',
+              'Xero rejected the app authorisation.',
+              503,
+            );
+          case 'unsupported_grant_type':
+            throw new XpmProblem('TOKEN_GRANT_TYPE', 'Xero rejected the grant type.', 503);
+        }
+      }
+    }
     throw new XpmProblem(
       'RECONNECT',
       'Xero rejected authorisation. Check the approved app and reconnect.',
       503,
     );
+  }
   requireSuccess(response, clock());
   const body = await boundedJson(response, 64 * 1024);
   if (

@@ -11,6 +11,37 @@ import {
 import { XpmProblem } from '../server/xpm/types';
 import type { Env } from './env';
 
+/** Only fixed diagnostic categories may appear in the browser return URL. */
+export function runtimeCallbackOutcome(error: unknown): string {
+  const outcomes: Record<string, string> = {
+    CONSENT_DECLINED: 'declined',
+    OAUTH_STATE: 'expired',
+    OAUTH_CODE: 'expired',
+    NO_PRACTICE: 'no-practice',
+    SCOPE: 'scope',
+    DISABLED: 'configuration',
+    CONFIGURATION: 'configuration',
+    MIGRATION: 'configuration',
+    RATE_LIMIT: 'rate-limit',
+    TOKEN_INVALID_CLIENT: 'token-invalid-client',
+    TOKEN_INVALID_GRANT: 'token-invalid-grant',
+    TOKEN_UNAUTHORIZED_CLIENT: 'token-unauthorized-client',
+    TOKEN_GRANT_TYPE: 'token-grant-type',
+    RECONNECT: 'token-rejected',
+    TOKEN_RESPONSE: 'token-response',
+    TOKEN_STORAGE: 'token-storage',
+    CONNECTIONS: 'connections-response',
+    IDENTIFIER: 'connections-identifier',
+    XERO_HTTP: 'provider-http',
+    NETWORK: 'provider-network',
+    RESPONSE: 'provider-response',
+    RESPONSE_LIMIT: 'provider-response-limit',
+    CONNECTION_CHANGED: 'connection-changed',
+  };
+  if (!(error instanceof XpmProblem) || !Object.hasOwn(outcomes, error.code)) return 'internal';
+  return outcomes[error.code];
+}
+
 /** Mounted after Access identity and mutation-CSRF checks. Never mounts in the proof allowlist. */
 export function xpmRoutes() {
   const app = new Hono<{ Bindings: Env; Variables: { actor: User } }>();
@@ -56,18 +87,7 @@ export function xpmRoutes() {
       await finishConnection(context.env, context.get('actor'), new URL(context.req.url));
       return context.redirect(landing, 303);
     } catch (error) {
-      const outcomes: Record<string, string> = {
-        CONSENT_DECLINED: 'declined',
-        OAUTH_STATE: 'expired',
-        OAUTH_CODE: 'expired',
-        NO_PRACTICE: 'no-practice',
-        SCOPE: 'scope',
-        DISABLED: 'configuration',
-        CONFIGURATION: 'configuration',
-        MIGRATION: 'configuration',
-        RATE_LIMIT: 'rate-limit',
-      };
-      const outcome = error instanceof XpmProblem ? (outcomes[error.code] ?? 'failed') : 'failed';
+      const outcome = runtimeCallbackOutcome(error);
       return context.redirect(`${landing}&xpm_error=${outcome}`, 303);
     }
   });

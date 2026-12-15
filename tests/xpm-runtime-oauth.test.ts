@@ -9,7 +9,8 @@ import {
   selectPractice,
   status,
 } from '../server/xpm/oauth';
-import { XPM_SCOPES, verifiedScopes, type XpmEnv } from '../server/xpm/types';
+import { XPM_SCOPES, XpmProblem, verifiedScopes, type XpmEnv } from '../server/xpm/types';
+import { runtimeCallbackOutcome } from '../worker/xpm-routes';
 import { verifiedScopes as verifiedReadScopes } from '../server/xpm-read/types';
 import { decrypt, sha256 } from '../server/xero/crypto';
 
@@ -197,6 +198,44 @@ describe('separate runtime Practice Manager consent', () => {
     await expect(pending(provider(`${XPM_SCOPES.join(' ')} projects`))).rejects.toMatchObject({
       code: 'SCOPE',
     });
+  });
+
+  it.each([
+    ['invalid_client', 'TOKEN_INVALID_CLIENT', 'token-invalid-client'],
+    ['invalid_grant', 'TOKEN_INVALID_GRANT', 'token-invalid-grant'],
+    ['unauthorized_client', 'TOKEN_UNAUTHORIZED_CLIENT', 'token-unauthorized-client'],
+    ['unsupported_grant_type', 'TOKEN_GRANT_TYPE', 'token-grant-type'],
+    ['unrecognised-provider-value', 'RECONNECT', 'token-rejected'],
+  ])(
+    'classifies token rejection %s without exposing provider content',
+    async (provider, code, outcome) => {
+      const fetcher = vi.fn(async () =>
+        new Response(
+          JSON.stringify({ error: provider, error_description: 'synthetic-private-value' }),
+          {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        ),
+      );
+      await expect(pending(fetcher)).rejects.toMatchObject({ code });
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect((await connection(runtime()))?.connected).toBe(0);
+      expect(runtimeCallbackOutcome(new XpmProblem(code, 'synthetic-private-value'))).toBe(outcome);
+    },
+  );
+
+  it('uses fixed categories for callback failures and never reflects arbitrary error data', () => {
+    expect(runtimeCallbackOutcome(new XpmProblem('CONNECTIONS', 'private'))).toBe(
+      'connections-response',
+    );
+    expect(runtimeCallbackOutcome(new XpmProblem('NETWORK', 'private'))).toBe('provider-network');
+    expect(runtimeCallbackOutcome(new XpmProblem('SCOPE', 'private'))).toBe('scope');
+    expect(runtimeCallbackOutcome(new XpmProblem('constructor', 'private'))).toBe('internal');
+    expect(runtimeCallbackOutcome(new XpmProblem('unknown-private-value', 'private'))).toBe(
+      'internal',
+    );
+    expect(runtimeCallbackOutcome(new Error('private'))).toBe('internal');
   });
 
   it('clears only runtime credentials on disconnect and invalidates pending authorisations', async () => {
