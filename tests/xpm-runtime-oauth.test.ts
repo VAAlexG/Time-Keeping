@@ -118,6 +118,19 @@ function tokenResponse(scope: string | undefined = XPM_SCOPES.join(' ')) {
 }
 
 describe('separate runtime Practice Manager consent', () => {
+  it('constructs native Worker requests with the redirect guard', async () => {
+    const mock = provider();
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(String(input), init);
+      expect(request.redirect).toBe('error');
+      expect(request.headers.has('Cookie')).toBe(false);
+      return mock(input, init);
+    });
+    await pending(fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+
   it('is disabled by default and does not interpret proof credentials as runtime configuration', async () => {
     const disabled = { DB: env.DB };
     expect(await status(disabled, actor, NOW)).toMatchObject({

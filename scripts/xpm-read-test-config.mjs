@@ -183,7 +183,7 @@ export function makeTestConfig(settings, production) {
     account_id: settings.accountId,
     main: '../../worker/xpm-read-test.ts',
     compatibility_date: '2026-08-08',
-    compatibility_flags: ['nodejs_compat'],
+    compatibility_flags: ['nodejs_compat', 'fetch_redirect_error'],
     workers_dev: false,
     preview_urls: false,
     keep_vars: false,

@@ -3,7 +3,7 @@
   "name": "timekeeper",
   "main": "worker/index.ts",
   "compatibility_date": "2026-08-08",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
   "rules": [
     {
       "type": "Data",
