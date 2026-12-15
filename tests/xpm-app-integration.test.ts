@@ -189,7 +189,7 @@ async function fixture() {
     const url = new URL(String(input));
     expect(url.origin).toBe('https://api.xero.com');
     expect(init?.credentials).toBe('omit');
-    expect(init?.redirect).toBe('error');
+    expect(init?.redirect).toBe('manual');
     if (url.pathname === '/connections')
       return Response.json([
         {

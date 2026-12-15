@@ -78,7 +78,7 @@ function provider(
 ) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
-    expect(init).toMatchObject({ method: 'GET', credentials: 'omit', redirect: 'error' });
+    expect(init).toMatchObject({ method: 'GET', credentials: 'omit', redirect: 'manual' });
     const overridden = await hook?.(url);
     if (overridden) return overridden;
     if (url.pathname === '/connections')

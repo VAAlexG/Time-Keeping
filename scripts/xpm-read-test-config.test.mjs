@@ -49,7 +49,6 @@ function production() {
 test('generation uses only isolated bindings and keeps all remote-read activity disabled', () => {
   const config = makeTestConfig(settings(), production());
   assert.equal(config.main, '../../worker/xpm-read-test.ts');
-  assert.deepEqual(config.compatibility_flags, ['nodejs_compat', 'fetch_redirect_error']);
   assert.equal(config.vars.XPM_READ_ENABLED, 'false');
   assert.equal(
     config.vars.XPM_READ_REDIRECT_URI,

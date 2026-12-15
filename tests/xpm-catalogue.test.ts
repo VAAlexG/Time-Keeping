@@ -138,7 +138,7 @@ describe('XPM catalogue scope and minimum-field transport', () => {
     expect(urls[2].searchParams.get('fields')).toBe(CURRENT_JOB_FIELDS);
     expect(urls[2].searchParams.get('detailed')).toBe('true');
     for (const [, init] of fetcher.mock.calls) {
-      expect(init).toMatchObject({ method: 'GET', redirect: 'error', credentials: 'omit' });
+      expect(init).toMatchObject({ method: 'GET', redirect: 'manual', credentials: 'omit' });
       expect(init?.body).toBeUndefined();
       expect(new Headers(init?.headers).get('Xero-Tenant-Id')).toBe(TENANT);
       expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${auth.token}`);
@@ -474,7 +474,7 @@ describe('XPM transport failures, response caps and retry boundaries', () => {
 
   it('does not retry failed transport requests or forward redirects', async () => {
     const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      expect(init?.redirect).toBe('error');
+      expect(init?.redirect).toBe('manual');
       throw new Error('PRIVATE-NETWORK-MARKER');
     });
     await expect(collect(fetcher)).rejects.toMatchObject({ code: 'NETWORK', status: 503 });

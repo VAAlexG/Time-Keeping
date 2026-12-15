@@ -38,7 +38,7 @@ const json = (body: unknown) =>
   new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
 function provider(scope = XPM_SCOPES.join(' '), tenantId = TENANT) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    expect(init?.redirect).toBe('error');
+    expect(init?.redirect).toBe('manual');
     expect(init?.credentials).toBe('omit');
     if (String(input) === 'https://identity.xero.com/connect/token')
       return json({
@@ -122,7 +122,7 @@ describe('separate runtime Practice Manager consent', () => {
     const mock = provider();
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(String(input), init);
-      expect(request.redirect).toBe('error');
+      expect(request.redirect).toBe('manual');
       expect(request.headers.has('Cookie')).toBe(false);
       return mock(input, init);
     });
@@ -130,6 +130,22 @@ describe('separate runtime Practice Manager consent', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
+  it('rejects provider redirects before another OAuth request', async () => {
+    for (const statusCode of [301, 302, 303, 307, 308]) {
+      for (const location of [undefined, 'https://unexpected.example.test/token']) {
+        const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+          expect(init?.redirect).toBe('manual');
+          return new Response(null, {
+            status: statusCode,
+            headers: location ? { Location: location } : {},
+          });
+        });
+        await expect(pending(fetcher)).rejects.toMatchObject({ code: 'XERO_HTTP' });
+        expect(fetcher).toHaveBeenCalledOnce();
+        expect((await connection(runtime()))?.connected).toBe(0);
+      }
+    }
+  });
 
   it('is disabled by default and does not interpret proof credentials as runtime configuration', async () => {
     const disabled = { DB: env.DB };
