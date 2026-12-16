@@ -297,7 +297,8 @@ describe('separate runtime Practice Manager consent', () => {
       return new Response(null, { status: 200 });
     });
     const disabled = runtime();
-    await expect(pending(fetcher, disabled, true)).rejects.toMatchObject({ code: 'RESET_DISABLED' });
+    const rejected = pending(fetcher, disabled, true);
+    await expect(rejected).rejects.toMatchObject({ code: 'RESET_DISABLED' });
     expect(fetcher).not.toHaveBeenCalled();
     await expect(pending(fetcher, config)).rejects.toMatchObject({ code: 'SCOPE' });
     expect(fetcher).toHaveBeenCalledTimes(1);
