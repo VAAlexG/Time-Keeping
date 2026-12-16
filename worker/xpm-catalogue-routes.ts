@@ -14,6 +14,10 @@ import {
   saveCatalogueMappings,
   stageCatalogue,
 } from '../server/xpm-catalogue/runtime';
+import {
+  catalogueReconciliation,
+  reconcileCatalogue,
+} from '../server/xpm-catalogue/reconciliation';
 import { validCsrf } from './csrf';
 
 /** Mount at /api/xpm-catalogue below verified Access/session identity. Not mounted by this module. */
@@ -79,10 +83,34 @@ export function xpmCatalogueRoutes(options: { fetcher?: typeof fetch; clock?: ()
   });
   app.get('/local', async (c) => {
     const parsed = paging
-      .extend({ search: z.string().max(240).optional() })
+      .extend({ search: z.string().max(240).optional(), clientId: z.string().uuid().optional() })
       .safeParse(c.req.query());
     if (!parsed.success) return c.json({ error: 'Choose a valid local catalogue page.' }, 400);
     return c.json(await localCatalogueItems(c.env, c.get('actor'), parsed.data));
+  });
+  app.get('/runs/:id/reconciliation', async (c) =>
+    c.json(await catalogueReconciliation(c.env, c.get('actor'), c.req.param('id'), clock())),
+  );
+  app.post('/runs/:id/reconcile', async (c) => {
+    const parsed = z
+      .object({
+        planHash: z.string().regex(/^[a-f0-9]{64}$/),
+        expectedReviewRevision: revision,
+        expectedLocalRevision: revision,
+        kind: z.enum(['client', 'job']),
+        action: z.enum(['link', 'create']),
+        xpmUuids: z.array(z.string().uuid()).min(1).max(200),
+      })
+      .strict()
+      .safeParse(await body(c));
+    if (!parsed.success)
+      return c.json(
+        { error: 'Approve up to 200 selected records from the current reconciliation.' },
+        400,
+      );
+    return c.json(
+      await reconcileCatalogue(c.env, c.get('actor'), c.req.param('id'), parsed.data, clock()),
+    );
   });
   app.put('/runs/:id/mappings', async (c) => {
     const common = { kind: z.enum(['client', 'job']), xpmUuid: z.string().uuid() };

@@ -63,3 +63,56 @@ export interface CataloguePreview {
   confirmation: string;
   expiresAt: number;
 }
+
+export type ReconciliationCategory =
+  'existing' | 'reviewed' | 'suggested' | 'new' | 'conflict' | 'parent_pending';
+
+export interface ReconciliationCandidate {
+  id: string;
+  name: string;
+  code: string | null;
+  clientId: string | null;
+  active: boolean;
+}
+
+export interface ReconciliationItem {
+  kind: CatalogueKind;
+  xpmUuid: string;
+  parentUuid: string | null;
+  data: {
+    name: string;
+    clientCode?: string | null;
+    jobNumber?: string;
+    clientName?: string;
+  };
+  category: ReconciliationCategory;
+  reason: string;
+  decision: { action: 'existing' | 'link' | 'create'; localId: string } | null;
+  match: ReconciliationCandidate | null;
+  /** At most five display candidates; candidateCount records the full count. */
+  candidates: ReconciliationCandidate[];
+  candidateCount: number;
+}
+
+export interface CatalogueReconciliation {
+  runId: string;
+  reviewRevision: number;
+  localRevision: number;
+  planHash: string;
+  expiresAt: number;
+  batchSize: 200;
+  counts: Record<CatalogueKind, Record<ReconciliationCategory, number>>;
+  items: ReconciliationItem[];
+  /** Existing local rows without a saved mapping in this snapshot remain intact. */
+  unmappedLocalClients: number;
+  unmappedLocalJobs: number;
+}
+
+export interface ReconcileCatalogueInput {
+  planHash: string;
+  expectedReviewRevision: number;
+  expectedLocalRevision: number;
+  kind: CatalogueKind;
+  action: 'link' | 'create';
+  xpmUuids: string[];
+}
