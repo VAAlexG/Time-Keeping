@@ -31,6 +31,8 @@ export function runtimeCallbackOutcome(error: unknown): string {
     RECONNECT: 'token-rejected',
     TOKEN_RESPONSE: 'token-response',
     TOKEN_STORAGE: 'token-storage',
+    RESET_DISABLED: 'reset-disabled',
+    RESET_UNCONFIRMED: 'reset-unconfirmed',
     CONNECTIONS: 'connections-response',
     IDENTIFIER: 'connections-identifier',
     XERO_HTTP: 'provider-http',
@@ -69,7 +71,7 @@ export function xpmRoutes() {
   );
   app.post('/oauth/start', async (context) => {
     const confirmation = z
-      .object({ permissionsConfirmed: z.literal(true) })
+      .object({ permissionsConfirmed: z.literal(true), resetConsent: z.literal(true).optional() })
       .strict()
       .safeParse(await context.req.json().catch(() => null));
     if (!confirmation.success)
@@ -78,7 +80,13 @@ export function xpmRoutes() {
         400,
       );
     return context.json(
-      await beginConnection(context.env, context.get('actor'), new URL(context.req.url).origin),
+      await beginConnection(
+        context.env,
+        context.get('actor'),
+        new URL(context.req.url).origin,
+        Date.now(),
+        confirmation.data.resetConsent === true,
+      ),
     );
   });
   app.get('/oauth/callback', async (context) => {
@@ -88,6 +96,8 @@ export function xpmRoutes() {
       await finishConnection(context.env, context.get('actor'), new URL(context.req.url));
       return context.redirect(landing, 303);
     } catch (error) {
+      if (error instanceof XpmProblem && error.code === 'RESET_COMPLETE')
+        return context.redirect(`${landing}&xpm_reset=complete`, 303);
       const outcome = runtimeCallbackOutcome(error);
       return context.redirect(`${landing}&xpm_error=${outcome}`, 303);
     }

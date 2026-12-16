@@ -66,15 +66,19 @@ function provider(scope = XPM_SCOPES.join(' '), tenantId = TENANT) {
     throw new Error('Unexpected provider request');
   });
 }
-async function pending(fetcher: typeof fetch = provider()) {
-  const start = await beginConnection(runtime(), actor, ORIGIN, NOW);
+async function pending(
+  fetcher: typeof fetch = provider(),
+  config: XpmEnv = runtime(),
+  reset = false,
+) {
+  const start = await beginConnection(config, actor, ORIGIN, NOW, reset);
   const authorization = new URL(start.authorisationUrl);
   const callback = new URL(CALLBACK);
   callback.search = new URLSearchParams({
     state: authorization.searchParams.get('state')!,
     code: 'runtime-code-fixture',
   }).toString();
-  const result = await finishConnection(runtime(), actor, callback, fetcher, NOW);
+  const result = await finishConnection(config, actor, callback, fetcher, NOW);
   return { authorization, callback, result };
 }
 
@@ -264,6 +268,51 @@ describe('separate runtime Practice Manager consent', () => {
     });
     expect(fetcher).toHaveBeenCalledOnce();
     expect((await connection(runtime()))?.connected).toBe(0);
+  });
+
+  it('requires explicit recovery enablement and intent before revoking a wider grant', async () => {
+    const config = runtime({
+      XPM_CONSENT_RESET_ENABLED: 'true',
+      XPM_CATALOGUE_ENABLED: 'false',
+      XPM_TIME_ENABLED: 'false',
+      XPM_READ_ENABLED: 'false',
+      XERO_ENABLED: 'false',
+    });
+    const scope = `${XPM_SCOPES.join(' ')} accounting.contacts.read`;
+    const header = btoa(JSON.stringify({ alg: 'HS256' })).replace(/=+$/, '');
+    const claims = btoa(JSON.stringify({ scope })).replace(/=+$/, '');
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === 'https://identity.xero.com/connect/token')
+        return json({
+          access_token: `${header}.${claims}.fixture`,
+          refresh_token: 'synthetic-reset-refresh',
+          token_type: 'Bearer',
+          expires_in: 1800,
+          scope,
+        });
+      expect(String(input)).toBe('https://identity.xero.com/connect/revocation');
+      expect(init?.method).toBe('POST');
+      expect(init?.redirect).toBe('manual');
+      expect(init?.body).toBe('token=synthetic-reset-refresh');
+      return new Response(null, { status: 200 });
+    });
+    await expect(pending(fetcher, runtime(), true)).rejects.toMatchObject({ code: 'RESET_DISABLED' });
+    expect(fetcher).not.toHaveBeenCalled();
+    await expect(pending(fetcher, config)).rejects.toMatchObject({ code: 'SCOPE' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    fetcher.mockClear();
+    await expect(pending(fetcher, config, true)).rejects.toMatchObject({ code: 'RESET_COMPLETE' });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect((await connection(config))?.connected).toBe(0);
+    expect((await connection(config))?.encrypted_tokens).toBeNull();
+    expect(
+      await env.DB.prepare('SELECT COUNT(*) AS n FROM xpm_oauth_states WHERE pending_id IS NOT NULL')
+        .first(),
+    ).toEqual({ n: 0 });
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM xpm_events WHERE action='oauth_reset_confirmed'")
+        .first(),
+    ).toEqual({ n: 1 });
   });
 
   it('classifies token rejection without exposing provider content', async () => {

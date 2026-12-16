@@ -19,6 +19,8 @@ import {
 
 const CALLBACK = '/api/xpm/oauth/callback';
 const TEN_MINUTES = 600_000;
+const RESET_PREFIX = 'reset.';
+const REVOCATION_URL = 'https://identity.xero.com/connect/revocation';
 const tokenContext = (tenantId: string) => `timekeeper:xpm:tenant:${tenantId}:v1`;
 const pendingContext = (stateHash: string) => `timekeeper:xpm:pending:${stateHash}:v1`;
 
@@ -82,6 +84,38 @@ function config(env: XpmEnv): string {
       503,
     );
   return redirect.href;
+}
+
+/** Recovery is explicitly enabled only on the isolated, disconnected test deployment. */
+async function consentResetAvailable(env: XpmEnv, now: number): Promise<boolean> {
+  if (
+    env.XPM_CONSENT_RESET_ENABLED !== 'true' ||
+    env.XPM_ENABLED !== 'true' ||
+    env.XPM_CATALOGUE_ENABLED !== 'false' ||
+    env.XPM_TIME_ENABLED !== 'false' ||
+    env.XPM_READ_ENABLED !== 'false' ||
+    env.XERO_ENABLED !== 'false'
+  )
+    return false;
+  const row = await env.DB.prepare(
+    `SELECT (
+      EXISTS(SELECT 1 FROM xpm_connection WHERE id=1 AND connected=0 AND encrypted_tokens IS NULL)
+      AND EXISTS(SELECT 1 FROM xpm_catalogue_control WHERE id=1 AND source='legacy' AND generation=0)
+      AND EXISTS(SELECT 1 FROM xpm_time_control WHERE id=1 AND paused=1 AND cutover_at IS NULL)
+      AND NOT EXISTS(SELECT 1 FROM xpm_time_deliveries)
+      AND NOT EXISTS(SELECT 1 FROM xpm_read_connection WHERE connected<>0)
+      AND NOT EXISTS(SELECT 1 FROM xero_projects_connection WHERE connected<>0 OR paused<>1)
+      AND NOT EXISTS(SELECT 1 FROM xpm_oauth_states WHERE pending_id IS NOT NULL AND selection_expires_at>?)
+    ) AS allowed`,
+  )
+    .bind(now)
+    .first<{ allowed: number }>();
+  return row?.allowed === 1;
+}
+
+async function requireConsentReset(env: XpmEnv, now: number): Promise<void> {
+  if (!(await consentResetAvailable(env, now)))
+    throw new XpmProblem('RESET_DISABLED', 'Consent reset is not available in this deployment.', 409);
 }
 
 async function readTokens(
@@ -175,6 +209,7 @@ async function exchange(
   now: number,
   previous?: TokenSet,
   clock: () => number = () => now,
+  resetConsent = false,
 ) {
   const response = await send(fetcher, TOKEN_URL, {
     method: 'POST',
@@ -223,11 +258,42 @@ async function exchange(
     Number(body.expires_in) > 86400
   )
     throw new XpmProblem('TOKEN_RESPONSE', 'Xero returned an incomplete token response.', 503);
+  let grant: ReturnType<typeof tokenGrant>;
+  try {
+    grant = tokenGrant(body, previous);
+  } catch (error) {
+    if (
+      !resetConsent ||
+      previous ||
+      data.get('grant_type') !== 'authorization_code' ||
+      !(error instanceof XpmGrantScopeProblem) ||
+      error.outcome !== 'scope-response-extra-accounting-claim-extra-accounting'
+    )
+      throw error;
+    await requireConsentReset(env, clock());
+    // The user explicitly requested revocation for this one-use OAuth state.
+    // Never store or use the wider grant for data access; send only the refresh
+    // token to Xero's fixed revocation endpoint, with no retries or redirects.
+    const revoked = await send(fetcher, REVOCATION_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${base64(new TextEncoder().encode(`${env.XPM_CLIENT_ID}:${env.XPM_CLIENT_SECRET}`))}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ token: body.refresh_token }).toString(),
+    }).catch(() => null);
+    if (revoked?.body && !revoked.body.locked) {
+      await revoked.body.cancel().catch(() => undefined);
+    }
+    if (revoked?.status !== 200)
+      throw new XpmProblem('RESET_UNCONFIRMED', 'Xero did not confirm consent revocation.', 503);
+    throw new XpmProblem('RESET_COMPLETE', 'Xero confirmed revocation. Reconnect normally.', 409);
+  }
   return {
     tokens: {
       access_token: body.access_token,
       refresh_token: body.refresh_token,
-      ...tokenGrant(body, previous),
+      ...grant,
     },
     expiresAt: now + Number(body.expires_in) * 1000,
   };
@@ -282,8 +348,10 @@ export async function beginConnection(
   actor: XpmActor,
   origin: string,
   now = Date.now(),
+  resetConsent = false,
 ) {
   requireAdmin(actor);
+  if (resetConsent) await requireConsentReset(env, now);
   const redirect = config(env);
   if (new URL(redirect).origin !== origin)
     throw new XpmProblem('CONFIGURATION', 'The XPM callback must use this app origin.', 503);
@@ -294,7 +362,7 @@ export async function beginConnection(
       'Apply the runtime XPM authorisation migration before setup.',
       503,
     );
-  const state = randomSecret();
+  const state = (resetConsent ? RESET_PREFIX : '') + randomSecret();
   await env.DB.batch([
     env.DB.prepare(
       'DELETE FROM xpm_oauth_states WHERE MAX(expires_at,COALESCE(selection_expires_at,0))<=?',
@@ -312,7 +380,7 @@ export async function beginConnection(
       now + TEN_MINUTES,
       now,
     ),
-    event(env, actor, 'oauth_started', null, now),
+    event(env, actor, resetConsent ? 'oauth_reset_started' : 'oauth_started', null, now),
   ]);
   const url = new URL('https://login.xero.com/identity/connect/authorize');
   url.search = new URLSearchParams({
@@ -362,12 +430,22 @@ export async function finishConnection(
   const code = url.searchParams.get('code');
   if (!code || code.length > 4096)
     throw new XpmProblem('OAUTH_CODE', 'Xero did not return a valid authorisation code.');
+  const resetConsent = state.startsWith(RESET_PREFIX);
+  if (resetConsent) await requireConsentReset(env, now);
   const grant = await exchange(
     env,
     new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: redirect }),
     fetcher,
     now,
-  );
+    undefined,
+    undefined,
+    resetConsent,
+  ).catch(async (error: unknown) => {
+    if (error instanceof XpmProblem && error.code === 'RESET_COMPLETE') {
+      await event(env, actor, 'oauth_reset_confirmed', null, now).run();
+    }
+    throw error;
+  });
   const choices = await practiceChoices(grant.tokens.access_token, fetcher, now);
   if (!choices.length)
     throw new XpmProblem(
@@ -655,6 +733,7 @@ export async function status(env: XpmEnv, actor: XpmActor, now = Date.now()) {
     ...base,
     enabled: true,
     configured,
+    resetConsentAvailable: configured && (await consentResetAvailable(env, now)),
     connection: current
       ? {
           connected: Boolean(current.connected),
