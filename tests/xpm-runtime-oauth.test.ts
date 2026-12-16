@@ -9,7 +9,8 @@ import {
   selectPractice,
   status,
 } from '../server/xpm/oauth';
-import { XPM_SCOPES, verifiedScopes, type XpmEnv } from '../server/xpm/types';
+import { XPM_SCOPES, XpmProblem, verifiedScopes, type XpmEnv } from '../server/xpm/types';
+import { runtimeCallbackOutcome } from '../worker/xpm-routes';
 import { verifiedScopes as verifiedReadScopes } from '../server/xpm-read/types';
 import { decrypt, sha256 } from '../server/xero/crypto';
 
@@ -37,7 +38,7 @@ const json = (body: unknown) =>
   new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
 function provider(scope = XPM_SCOPES.join(' '), tenantId = TENANT) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    expect(init?.redirect).toBe('error');
+    expect(init?.redirect).toBe('manual');
     expect(init?.credentials).toBe('omit');
     if (String(input) === 'https://identity.xero.com/connect/token')
       return json({
@@ -65,15 +66,19 @@ function provider(scope = XPM_SCOPES.join(' '), tenantId = TENANT) {
     throw new Error('Unexpected provider request');
   });
 }
-async function pending(fetcher: typeof fetch = provider()) {
-  const start = await beginConnection(runtime(), actor, ORIGIN, NOW);
+async function pending(
+  fetcher: typeof fetch = provider(),
+  config: XpmEnv = runtime(),
+  reset = false,
+) {
+  const start = await beginConnection(config, actor, ORIGIN, NOW, reset);
   const authorization = new URL(start.authorisationUrl);
   const callback = new URL(CALLBACK);
   callback.search = new URLSearchParams({
     state: authorization.searchParams.get('state')!,
     code: 'runtime-code-fixture',
   }).toString();
-  const result = await finishConnection(runtime(), actor, callback, fetcher, NOW);
+  const result = await finishConnection(config, actor, callback, fetcher, NOW);
   return { authorization, callback, result };
 }
 
@@ -117,6 +122,35 @@ function tokenResponse(scope: string | undefined = XPM_SCOPES.join(' ')) {
 }
 
 describe('separate runtime Practice Manager consent', () => {
+  it('constructs native Worker requests with the redirect guard', async () => {
+    const mock = provider();
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(String(input), init);
+      expect(request.redirect).toBe('manual');
+      expect(request.headers.has('Cookie')).toBe(false);
+      return mock(input, init);
+    });
+    await pending(fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects provider redirects before another OAuth request', async () => {
+    for (const statusCode of [301, 302, 303, 307, 308]) {
+      for (const location of [undefined, 'https://unexpected.example.test/token']) {
+        const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+          expect(init?.redirect).toBe('manual');
+          return new Response(null, {
+            status: statusCode,
+            headers: location ? { Location: location } : {},
+          });
+        });
+        await expect(pending(fetcher)).rejects.toMatchObject({ code: 'XERO_HTTP' });
+        expect(fetcher).toHaveBeenCalledOnce();
+        expect((await connection(runtime()))?.connected).toBe(0);
+      }
+    }
+  });
+
   it('is disabled by default and does not interpret proof credentials as runtime configuration', async () => {
     const disabled = { DB: env.DB };
     expect(await status(disabled, actor, NOW)).toMatchObject({
@@ -197,6 +231,117 @@ describe('separate runtime Practice Manager consent', () => {
     await expect(pending(provider(`${XPM_SCOPES.join(' ')} projects`))).rejects.toMatchObject({
       code: 'SCOPE',
     });
+  });
+
+  it('reports only fixed scope categories while rejecting an incorrect grant', async () => {
+    const cases = [
+      [`${XPM_SCOPES.join(' ')} projects`, 'scope-response-extra-projects-claim-absent'],
+      [
+        XPM_SCOPES.filter((scope) => scope !== 'offline_access').join(' '),
+        'scope-response-missing-offline-claim-absent',
+      ],
+      [`${XPM_SCOPES.join(' ')} private-sentinel`, 'scope-response-extra-other-claim-absent'],
+    ];
+    for (const [scope, outcome] of cases) {
+      const fetcher = provider(scope);
+      await expect(pending(fetcher)).rejects.toMatchObject({ code: 'SCOPE', outcome });
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect((await connection(runtime()))?.connected).toBe(0);
+    }
+  });
+
+  it('distinguishes inconsistent token metadata without accepting it', async () => {
+    const header = btoa(JSON.stringify({ alg: 'HS256' }));
+    const claims = btoa(JSON.stringify({ scope: XPM_SCOPES.filter((scope) => scope !== 'email') }));
+    const fetcher = vi.fn(async () =>
+      json({
+        access_token: `${header}.${claims.replace(/=+$/, '')}.fixture`,
+        refresh_token: 'synthetic-refresh',
+        token_type: 'Bearer',
+        expires_in: 1800,
+        scope: XPM_SCOPES.join(' '),
+      }),
+    );
+    await expect(pending(fetcher)).rejects.toMatchObject({
+      code: 'SCOPE',
+      outcome: 'scope-identity-mismatch',
+    });
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect((await connection(runtime()))?.connected).toBe(0);
+  });
+
+  it('requires explicit recovery enablement and intent before revoking a wider grant', async () => {
+    const config = runtime({
+      XPM_CONSENT_RESET_ENABLED: 'true',
+      XPM_CATALOGUE_ENABLED: 'false',
+      XPM_TIME_ENABLED: 'false',
+      XPM_READ_ENABLED: 'false',
+      XERO_ENABLED: 'false',
+    });
+    const scope = `${XPM_SCOPES.join(' ')} accounting.contacts.read`;
+    const header = btoa(JSON.stringify({ alg: 'HS256' })).replace(/=+$/, '');
+    const claims = btoa(JSON.stringify({ scope })).replace(/=+$/, '');
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === 'https://identity.xero.com/connect/token')
+        return json({
+          access_token: `${header}.${claims}.fixture`,
+          refresh_token: 'synthetic-reset-refresh',
+          token_type: 'Bearer',
+          expires_in: 1800,
+          scope,
+        });
+      expect(String(input)).toBe('https://identity.xero.com/connect/revocation');
+      expect(init?.method).toBe('POST');
+      expect(init?.redirect).toBe('manual');
+      expect(init?.body).toBe('token=synthetic-reset-refresh');
+      return new Response(null, { status: 200 });
+    });
+    const disabled = runtime();
+    const rejected = pending(fetcher, disabled, true);
+    await expect(rejected).rejects.toMatchObject({ code: 'RESET_DISABLED' });
+    expect(fetcher).not.toHaveBeenCalled();
+    await expect(pending(fetcher, config)).rejects.toMatchObject({ code: 'SCOPE' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    fetcher.mockClear();
+    await expect(pending(fetcher, config, true)).rejects.toMatchObject({ code: 'RESET_COMPLETE' });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect((await connection(config))?.connected).toBe(0);
+    expect((await connection(config))?.encrypted_tokens).toBeNull();
+    const pendingSql = 'SELECT COUNT(*) AS n FROM xpm_oauth_states WHERE pending_id IS NOT NULL';
+    const eventSql = "SELECT COUNT(*) AS n FROM xpm_events WHERE action='oauth_reset_confirmed'";
+    expect(await env.DB.prepare(pendingSql).first()).toEqual({ n: 0 });
+    expect(await env.DB.prepare(eventSql).first()).toEqual({ n: 1 });
+  });
+
+  it('classifies token rejection without exposing provider content', async () => {
+    const cases = [
+      ['invalid_client', 'TOKEN_INVALID_CLIENT', 'token-invalid-client'],
+      ['invalid_grant', 'TOKEN_INVALID_GRANT', 'token-invalid-grant'],
+      ['unauthorized_client', 'TOKEN_UNAUTHORIZED_CLIENT', 'token-unauthorized-client'],
+      ['unsupported_grant_type', 'TOKEN_GRANT_TYPE', 'token-grant-type'],
+      ['unknown', 'RECONNECT', 'token-rejected'],
+    ];
+    for (const [rejection, code, outcome] of cases) {
+      const body = JSON.stringify({ error: rejection, error_description: 'private' });
+      const fetcher = vi.fn(async () => {
+        return new Response(body, { status: 400, headers: { 'Content-Type': 'application/json' } });
+      });
+      await expect(pending(fetcher)).rejects.toMatchObject({ code });
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect((await connection(runtime()))?.connected).toBe(0);
+      expect(runtimeCallbackOutcome(new XpmProblem(code, 'private'))).toBe(outcome);
+    }
+  });
+
+  it('maps callback failures to fixed categories only', () => {
+    expect(runtimeCallbackOutcome(new XpmProblem('CONNECTIONS', 'private'))).toBe(
+      'connections-response',
+    );
+    expect(runtimeCallbackOutcome(new XpmProblem('NETWORK', 'private'))).toBe('provider-network');
+    expect(runtimeCallbackOutcome(new XpmProblem('SCOPE', 'private'))).toBe('scope');
+    expect(runtimeCallbackOutcome(new XpmProblem('constructor', 'private'))).toBe('internal');
+    expect(runtimeCallbackOutcome(new XpmProblem('unknown', 'private'))).toBe('internal');
+    expect(runtimeCallbackOutcome(new Error('private'))).toBe('internal');
   });
 
   it('clears only runtime credentials on disconnect and invalidates pending authorisations', async () => {

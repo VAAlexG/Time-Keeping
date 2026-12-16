@@ -15,6 +15,7 @@ const integer = z.number().int().nonnegative();
 export const runtimeStatusSchema = z.object({
   enabled: z.boolean(),
   configured: z.boolean(),
+  resetConsentAvailable: z.boolean().optional(),
   readOnly: z.literal(false),
   automaticWrites: z.literal(false),
   purpose: z.literal('catalogue-and-reviewed-time'),

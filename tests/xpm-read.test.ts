@@ -108,7 +108,7 @@ function choices() {
 function provider(overrides: Partial<Record<string, () => Response | Promise<Response>>> = {}) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    expect(init?.redirect).toBe('error');
+    expect(init?.redirect).toBe('manual');
     expect(init?.credentials).toBe('omit');
     if (overrides[url]) return overrides[url]!();
     if (url === TOKEN) return json(token());

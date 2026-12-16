@@ -74,7 +74,7 @@ describe('XPM staff and task discovery', () => {
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input));
       expect(url.origin).toBe('https://api.xero.com');
-      expect(init).toMatchObject({ method: 'GET', credentials: 'omit', redirect: 'error' });
+      expect(init).toMatchObject({ method: 'GET', credentials: 'omit', redirect: 'manual' });
       expect(new Headers(init?.headers).get('Xero-Tenant-Id')).toBe(TENANT);
       expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${auth.token}`);
       expect(url.searchParams.get('fields')).toBeTruthy();
@@ -190,7 +190,7 @@ describe('XPM duration-write boundary', () => {
       expect(String(input)).toBe('https://api.xero.com/practicemanager/3.1/time.api/add');
       expect(init).toMatchObject({
         method: 'POST',
-        redirect: 'error',
+        redirect: 'manual',
         credentials: 'omit',
         body: JSON.stringify(payload),
       });

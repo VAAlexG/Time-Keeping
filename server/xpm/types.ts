@@ -12,6 +12,11 @@ export type {
 export interface XpmEnv {
   DB: D1Database;
   XPM_ENABLED?: string;
+  XPM_CONSENT_RESET_ENABLED?: string;
+  XPM_CATALOGUE_ENABLED?: string;
+  XPM_TIME_ENABLED?: string;
+  XPM_READ_ENABLED?: string;
+  XERO_ENABLED?: string;
   XPM_CLIENT_ID?: string;
   XPM_CLIENT_SECRET?: string;
   XPM_REDIRECT_URI?: string;
@@ -56,4 +61,39 @@ export function verifiedScopes(value: unknown): string[] {
       503,
     );
   return scopes;
+}
+
+/** Summarise only known permission categories, never token values or provider text. */
+function scopeSummary(value: unknown): string {
+  if (value === undefined) return 'absent';
+  if (typeof value !== 'string' || value.length > 2000) return 'malformed';
+  const scopes = new Set(value.split(/\s+/).filter(Boolean));
+  const requiredLabels = ['offline', 'client', 'job', 'staff', 'time'];
+  const missing = REQUIRED_SCOPES.flatMap((scope, index) =>
+    scopes.has(scope) ? [] : [requiredLabels[index]],
+  );
+  const extra = [...scopes].filter((scope) => !(XPM_SCOPES as readonly string[]).includes(scope));
+  const groups = new Set<string>();
+  for (const scope of extra) {
+    if (scope === 'projects' || scope.startsWith('projects.')) groups.add('projects');
+    else if (scope.startsWith('accounting.')) groups.add('accounting');
+    else if (scope === 'practicemanager.time.read') groups.add('time-read');
+    else if (scope === 'practicemanager' || scope.startsWith('practicemanager.')) groups.add('xpm');
+    else groups.add('other');
+  }
+  const parts = [];
+  if (missing.length) parts.push('missing', ...missing);
+  if (groups.size) parts.push('extra', ...[...groups].sort());
+  return parts.length ? parts.join('-') : 'ok';
+}
+
+export class XpmGrantScopeProblem extends XpmReadProblem {
+  readonly outcome: string;
+
+  constructor(response: unknown, claim: unknown, mismatch = false) {
+    super('SCOPE', 'Xero did not confirm the exact approved runtime grant.', 503);
+    this.outcome = mismatch
+      ? 'scope-identity-mismatch'
+      : `scope-response-${scopeSummary(response)}-claim-${scopeSummary(claim)}`;
+  }
 }

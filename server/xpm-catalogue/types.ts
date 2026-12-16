@@ -58,6 +58,8 @@ export interface CatalogueSnapshot {
   readonly startedAt: number;
   readonly completedAt: number;
   readonly clientPages: number;
+  /** Exact active parents recovered through bounded individual UUID reads. */
+  readonly supplementalClientReads: number;
   readonly requests: number;
   readonly responseBytes: number;
   readonly clients: readonly CatalogueClient[];

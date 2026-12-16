@@ -24,6 +24,7 @@ export default function XpmRuntimeSetup({
   const [selection, setSelection] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [disconnectConfirmed, setDisconnectConfirmed] = useState(false);
+  const [resetConfirmed, setResetConfirmed] = useState(false);
   const working = useRef(false);
   const refresh = useCallback(async () => {
     const result = runtimeStatusSchema.safeParse(await xpmRequest('/api/xpm/status', csrf));
@@ -63,7 +64,9 @@ export default function XpmRuntimeSetup({
     );
   const selected = choices.find((item) => item.key === selection);
   const ready = Boolean(data?.enabled && data.configured);
-  const callbackError = new URLSearchParams(window.location.search).get('xpm_error');
+  const params = new URLSearchParams(window.location.search);
+  const callbackError = params.get('xpm_error');
+  const resetComplete = params.get('xpm_reset') === 'complete';
   return (
     <div className="xpm-read-setup" aria-busy={busy}>
       <section className="panel">
@@ -81,6 +84,11 @@ export default function XpmRuntimeSetup({
           and staff reads plus time access; catalogue changes and time sends remain separate
           administrator actions.
         </p>
+        {resetComplete && (
+          <p className="message success" role="status">
+            Xero confirmed revocation. Connect again with Practice Manager permissions.
+          </p>
+        )}
         {callbackError && (
           <p className="message warning">
             Xero sign-in did not complete. Refresh status and check the runtime app permissions
@@ -157,6 +165,44 @@ export default function XpmRuntimeSetup({
         >
           Connect runtime app with Xero
         </button>
+        {data?.resetConsentAvailable && !data.connection?.connected && (
+          <div className="panel">
+            <h3>Reset previous Xero consent</h3>
+            <p>
+              This recovery action can revoke this Xero user's grant and remove all of their
+              connections to this app. It does not delete the app, other apps or local timesheets.
+              Use only after confirming no other workflow relies on these connections.
+            </p>
+            <label>
+              <input
+                type="checkbox"
+                checked={resetConfirmed}
+                onChange={(event) => setResetConfirmed(event.target.checked)}
+              />{' '}
+              I authorise revocation if Xero returns the known extra Accounting permissions.
+            </label>
+            <button
+              className="button secondary"
+              disabled={busy || !ready || !permissionsConfirmed || !resetConfirmed}
+              onClick={() =>
+                void act(async () => {
+                  const result = await xpmRequest<{ authorisationUrl: string }>(
+                    '/api/xpm/oauth/start',
+                    csrf,
+                    { permissionsConfirmed: true, resetConsent: true },
+                  );
+                  const destination = verifiedRuntimeAuthorisationUrl(
+                    result.authorisationUrl,
+                    window.location.origin,
+                  );
+                  window.location.assign(destination);
+                })
+              }
+            >
+              Authorise and reset old consent
+            </button>
+          </div>
+        )}
         {choices.length > 0 && (
           <div className="panel">
             <h3>Confirm the practice</h3>

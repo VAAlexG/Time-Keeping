@@ -47,11 +47,14 @@ export async function send(
   url: string,
   init: RequestInit,
 ): Promise<Response> {
+  let response: Response;
   try {
-    return await fetcher(url, {
+    // Manual redirects work on older Worker compatibility dates too.
+    // Do not follow a provider redirect with an OAuth credential or write payload.
+    response = await fetcher(url, {
       ...init,
       credentials: 'omit',
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(15_000),
     });
   } catch {
@@ -61,6 +64,17 @@ export async function send(
       503,
     );
   }
+  if (
+    [301, 302, 303, 307, 308].includes(response.status) ||
+    response.redirected ||
+    response.type === 'opaqueredirect'
+  ) {
+    if (response.body && !response.body.locked) {
+      await response.body.cancel().catch(() => undefined);
+    }
+    throw new XpmReadProblem('XERO_HTTP', 'Xero returned an unexpected redirect.', 502);
+  }
+  return response;
 }
 
 export function retrySeconds(response: Response, now: number): number {
