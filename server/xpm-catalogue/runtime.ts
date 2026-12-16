@@ -4,6 +4,7 @@ import { boundedJson, CONNECTIONS_URL, requireSuccess, retrySeconds, send } from
 import { sha256 } from '../xero/crypto';
 import { fetchXpmCatalogue } from './catalogue';
 import { catalogueSource } from './source';
+import { BULK_CREATE_REVIEW, bulkCreateFingerprint } from './reconciliation-review';
 import type {
   CatalogueEnv,
   CatalogueKind,
@@ -106,7 +107,13 @@ async function loadRun(db: D1Database, id: string): Promise<CatalogueRun> {
   if (!run) problem('CATALOGUE_NOT_FOUND', 'Catalogue run not found.', 404);
   return run;
 }
-async function editable(env: CatalogueEnv, actor: XpmActor, id: string, now: number) {
+/** Server-only prerequisite shared by manual mapping and bulk reconciliation. */
+export async function editableCatalogueRun(
+  env: CatalogueEnv,
+  actor: XpmActor,
+  id: string,
+  now: number,
+) {
   enabled(env, actor);
   const run = await loadRun(env.DB, id);
   if (!['staged', 'reviewed'].includes(run.state))
@@ -435,7 +442,13 @@ export async function catalogueItems(
 export async function localCatalogueItems(
   env: CatalogueEnv,
   actor: XpmActor,
-  input: { kind: CatalogueKind; search?: string; after?: string; limit?: number },
+  input: {
+    kind: CatalogueKind;
+    search?: string;
+    after?: string;
+    limit?: number;
+    clientId?: string;
+  },
 ) {
   enabled(env, actor);
   kind(input.kind);
@@ -443,14 +456,22 @@ export async function localCatalogueItems(
   const search = input.search ?? '';
   if (typeof search !== 'string' || search.length > 240)
     problem('CATALOGUE_INPUT', 'Search is too long.', 400);
+  if (input.clientId !== undefined && input.kind !== 'job')
+    problem('CATALOGUE_INPUT', 'Only job searches can be limited to a reviewed client.', 400);
+  const clientId = input.clientId === undefined ? null : requireUuid(input.clientId);
   const table = input.kind === 'client' ? 'clients' : 'jobs';
   const extra =
     input.kind === 'client' ? 'client_code AS code' : 'job_code AS code,client_id AS clientId';
   const rows = await env.DB.prepare(
     `SELECT id,name,external_id AS externalId,source,active,${extra} FROM ${table}
-    WHERE id>? AND instr(lower(name),lower(?))>0 ORDER BY id LIMIT ?`,
+    WHERE id>? AND instr(lower(name),lower(?))>0 ${clientId ? 'AND client_id=?' : ''} ORDER BY id LIMIT ?`,
   )
-    .bind(input.after ? requireUuid(input.after) : '', search, limit + 1)
+    .bind(
+      input.after ? requireUuid(input.after) : '',
+      search,
+      ...(clientId ? [clientId] : []),
+      limit + 1,
+    )
     .all<{ id: string }>();
   const visible = rows.results.slice(0, limit);
   return { items: visible, nextCursor: rows.results.length > limit ? visible.at(-1)!.id : null };
@@ -462,10 +483,12 @@ export async function saveCatalogueMappings(
   id: string,
   input: { expectedReviewRevision: number; mappings: MappingInput[] },
   now = Date.now(),
+  bulkReview?: { localRevision: number; createParents: ReadonlyMap<string, string | null> },
 ) {
-  const run = await editable(env, actor, id, now);
+  const run = await editableCatalogueRun(env, actor, id, now);
   id = run.id;
   integer(input.expectedReviewRevision);
+  if (bulkReview) integer(bulkReview.localRevision);
   if (input.expectedReviewRevision !== run.review_revision)
     problem('CATALOGUE_REVIEW_CHANGED', 'Refresh the current mapping review.');
   if (!Array.isArray(input.mappings) || !input.mappings.length || input.mappings.length > 200)
@@ -563,7 +586,15 @@ export async function saveCatalogueMappings(
             : item.previous_action === 'create'
               ? item.previous_local!
               : crypto.randomUUID(),
-        fingerprint: item.requested_action === 'link' ? item.fingerprint : null,
+        fingerprint:
+          item.requested_action === 'link'
+            ? item.fingerprint
+            : bulkReview
+              ? bulkCreateFingerprint(
+                  bulkReview.localRevision,
+                  bulkReview.createParents.get(`${itemKind}:${item.uuid}`) ?? null,
+                )
+              : null,
       });
     }
   }
@@ -571,8 +602,14 @@ export async function saveCatalogueMappings(
   await atomic(env.DB, [
     guard(
       env.DB,
-      `${selected.sql} AND EXISTS(SELECT 1 FROM xpm_catalogue_runs WHERE id=? AND review_revision=? AND state IN ('staged','reviewed'))`,
-      [...selected.values, id, run.review_revision],
+      `${selected.sql} AND EXISTS(SELECT 1 FROM xpm_catalogue_runs WHERE id=? AND review_revision=? AND state IN ('staged','reviewed'))
+      ${bulkReview ? 'AND EXISTS(SELECT 1 FROM xpm_catalogue_control WHERE id=1 AND local_revision=?)' : ''}`,
+      [
+        ...selected.values,
+        id,
+        run.review_revision,
+        ...(bulkReview ? [bulkReview.localRevision] : []),
+      ],
     ),
     env.DB.prepare(
       `INSERT INTO xpm_catalogue_decisions(run_id,kind,xpm_uuid,action,local_id,local_fingerprint,decided_by,decided_at)
@@ -582,7 +619,17 @@ export async function saveCatalogueMappings(
     env.DB.prepare(
       `UPDATE xpm_catalogue_runs SET review_revision=review_revision+1,state='staged',preview_hash=NULL,preview_json=NULL,preview_local_revision=NULL,reviewed_by=NULL,reviewed_at=NULL WHERE id=?`,
     ).bind(id),
-    event(env.DB, actor, run, 'mappings_saved', { count: decisions.length }, now),
+    event(
+      env.DB,
+      actor,
+      run,
+      bulkReview ? 'reconciliation_saved' : 'mappings_saved',
+      {
+        count: decisions.length,
+        ...(bulkReview ? { localRevision: bulkReview.localRevision } : {}),
+      },
+      now,
+    ),
   ]);
   return summary(env.DB, await loadRun(env.DB, id));
 }
@@ -626,6 +673,23 @@ async function validatedPlan(db: D1Database, run: CatalogueRun) {
     problem(
       'PROJECTS_DELIVERY_UNRESOLVED',
       'Resolve in-flight or uncertain Projects deliveries before switching the catalogue. Unsent approvals will remain frozen after cutover.',
+    );
+  const staleBulkCreate = await db
+    .prepare(
+      `SELECT 1 FROM xpm_catalogue_decisions d
+      JOIN xpm_catalogue_items i USING(run_id,kind,xpm_uuid)
+      LEFT JOIN xpm_catalogue_decisions parent ON parent.run_id=i.run_id AND parent.kind='client' AND parent.xpm_uuid=i.parent_uuid
+      JOIN xpm_catalogue_control c ON c.id=1
+      WHERE d.run_id=? AND d.action='create' AND d.local_fingerprint IS NOT NULL
+      AND d.local_fingerprint IS NOT json_array(?,c.local_revision,CASE WHEN d.kind='job' THEN parent.local_id ELSE NULL END)
+      LIMIT 1`,
+    )
+    .bind(run.id, BULK_CREATE_REVIEW)
+    .first();
+  if (staleBulkCreate)
+    problem(
+      'CATALOGUE_RECONCILIATION_CHANGED',
+      'The local catalogue or a reviewed parent changed after bulk creation was approved. Refresh reconciliation and review the affected records again.',
     );
   const clientConflict = await db
     .prepare(
@@ -731,7 +795,7 @@ export async function previewCatalogue(
   input: { expectedReviewRevision: number },
   now = Date.now(),
 ): Promise<CataloguePreview> {
-  const run = await editable(env, actor, id, now);
+  const run = await editableCatalogueRun(env, actor, id, now);
   id = run.id;
   if (integer(input.expectedReviewRevision) !== run.review_revision)
     problem('CATALOGUE_REVIEW_CHANGED', 'Refresh the current mapping review.');
@@ -803,7 +867,7 @@ export async function promoteCatalogue(
       counts: preview.counts,
       alreadyApplied: true,
     };
-  run = await editable(env, actor, id, now);
+  run = await editableCatalogueRun(env, actor, id, now);
   if (run.state !== 'reviewed' || preview.expiresAt <= now)
     problem('CATALOGUE_EXPIRED', 'Generate a fresh promotion preview.');
   const state = await catalogueSource(env.DB),

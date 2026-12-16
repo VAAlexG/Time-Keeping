@@ -29,6 +29,8 @@ Stage results expire after 24 hours; promotion previews expire after ten minutes
 
 ## Mapping and history preservation
 
+The [bulk reconciliation workflow](xpm-bulk-reconciliation.md) adds an administrator-reviewed analysis of the complete staged and local inventories. `GET /runs/:id/reconciliation` returns the plan, category counts, selected-record suggestions, analysis digest and current review/local revisions. `POST /runs/:id/reconcile` approves up to 200 exact selected UUIDs using that digest, both revisions, the record kind and an explicit `link` or `create` action. It saves decisions only; the final preview and atomic promotion remain separate. Duplicate or conflicting candidates and jobs without a reviewed parent are not eligible for bulk approval. Previously saved manual decisions and established identities are preserved.
+
 The durable identity tables are:
 
 - `xpm_catalogue_client_links(tenant_id,client_uuid,client_id,...)`, with a real client foreign key and unique local client ID.
