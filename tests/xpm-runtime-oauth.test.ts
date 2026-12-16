@@ -296,7 +296,8 @@ describe('separate runtime Practice Manager consent', () => {
       expect(init?.body).toBe('token=synthetic-reset-refresh');
       return new Response(null, { status: 200 });
     });
-    await expect(pending(fetcher, runtime(), true)).rejects.toMatchObject({ code: 'RESET_DISABLED' });
+    const disabled = runtime();
+    await expect(pending(fetcher, disabled, true)).rejects.toMatchObject({ code: 'RESET_DISABLED' });
     expect(fetcher).not.toHaveBeenCalled();
     await expect(pending(fetcher, config)).rejects.toMatchObject({ code: 'SCOPE' });
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -305,14 +306,10 @@ describe('separate runtime Practice Manager consent', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect((await connection(config))?.connected).toBe(0);
     expect((await connection(config))?.encrypted_tokens).toBeNull();
-    expect(
-      await env.DB.prepare('SELECT COUNT(*) AS n FROM xpm_oauth_states WHERE pending_id IS NOT NULL')
-        .first(),
-    ).toEqual({ n: 0 });
-    expect(
-      await env.DB.prepare("SELECT COUNT(*) AS n FROM xpm_events WHERE action='oauth_reset_confirmed'")
-        .first(),
-    ).toEqual({ n: 1 });
+    const pendingSql = 'SELECT COUNT(*) AS n FROM xpm_oauth_states WHERE pending_id IS NOT NULL';
+    const eventSql = "SELECT COUNT(*) AS n FROM xpm_events WHERE action='oauth_reset_confirmed'";
+    expect(await env.DB.prepare(pendingSql).first()).toEqual({ n: 0 });
+    expect(await env.DB.prepare(eventSql).first()).toEqual({ n: 1 });
   });
 
   it('classifies token rejection without exposing provider content', async () => {

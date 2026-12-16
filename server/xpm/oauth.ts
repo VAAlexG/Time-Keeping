@@ -115,7 +115,7 @@ async function consentResetAvailable(env: XpmEnv, now: number): Promise<boolean>
 
 async function requireConsentReset(env: XpmEnv, now: number): Promise<void> {
   if (!(await consentResetAvailable(env, now)))
-    throw new XpmProblem('RESET_DISABLED', 'Consent reset is not available in this deployment.', 409);
+    throw new XpmProblem('RESET_DISABLED', 'Consent reset is unavailable here.', 409);
 }
 
 async function readTokens(

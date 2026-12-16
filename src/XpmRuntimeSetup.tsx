@@ -86,7 +86,7 @@ export default function XpmRuntimeSetup({
         </p>
         {resetComplete && (
           <p className="message success" role="status">
-            Xero confirmed revocation. Connect normally to request only Practice Manager permissions.
+            Xero confirmed revocation. Connect again with Practice Manager permissions.
           </p>
         )}
         {callbackError && (
@@ -191,9 +191,11 @@ export default function XpmRuntimeSetup({
                     csrf,
                     { permissionsConfirmed: true, resetConsent: true },
                   );
-                  window.location.assign(
-                    verifiedRuntimeAuthorisationUrl(result.authorisationUrl, window.location.origin),
+                  const destination = verifiedRuntimeAuthorisationUrl(
+                    result.authorisationUrl,
+                    window.location.origin,
                   );
+                  window.location.assign(destination);
                 })
               }
             >
