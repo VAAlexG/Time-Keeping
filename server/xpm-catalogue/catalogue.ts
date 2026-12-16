@@ -11,6 +11,8 @@ import type {
 
 const CLIENT_URL = 'https://api.xero.com/practicemanager/3.1/client.api/paged-list';
 const JOB_URL = 'https://api.xero.com/practicemanager/3.1/job.api/current';
+const CLIENT_DETAIL_URL = 'https://api.xero.com/practicemanager/3.1/client.api/get/';
+const MAX_PARENT_LOOKUPS = 10;
 export const CLIENT_FIELDS = 'uuid,name,clientCode,exportCode,isArchived,isDeleted';
 export const CURRENT_JOB_FIELDS = 'id,uuid,name,state,client.uuid,client.name';
 
@@ -110,6 +112,21 @@ function parseJob(value: unknown): CatalogueCurrentJob {
     clientUuid: uuid(value.client.uuid),
     clientName: text(value.client.name, 512),
   });
+}
+
+/** Bounded administrator-facing explanation, not a provider body or a partial snapshot. */
+function coverageProblem(jobs: readonly CatalogueCurrentJob[], reason: string): never {
+  const parents = new Set(jobs.map((job) => job.clientUuid));
+  const refs = jobs
+    .map((job) => job.jobNumber)
+    .filter((number) => /^[A-Za-z0-9_-]{1,32}$/.test(number))
+    .slice(0, 5);
+  const detail = refs.length ? ` Example job references: ${refs.join(', ')}.` : '';
+  throw new XpmReadProblem(
+    'CATALOGUE_UNRESOLVED_CLIENT',
+    `${jobs.length} current job(s) refer to ${parents.size} missing client(s). ${reason}${detail} No catalogue was staged.`,
+    502,
+  );
 }
 
 function envelope(body: unknown, resource: 'clients' | 'jobs'): Record<string, unknown> {
@@ -240,7 +257,7 @@ export async function fetchXpmCatalogue(
   const startedAt = clock();
   let requests = 0;
   let responseBytes = 0;
-  async function get(url: string): Promise<unknown> {
+  async function get(url: string, allowNotFound = false): Promise<unknown> {
     await options.beforeRequest?.();
     requests++;
     const response = await send(fetcher, url, {
@@ -254,6 +271,10 @@ export async function fetchXpmCatalogue(
     });
     try {
       await options.afterResponse?.(response);
+      if (allowNotFound && response.status === 404) {
+        await response.body?.cancel().catch(() => undefined);
+        return null;
+      }
       // Sample at receipt; Retry-After HTTP dates must not use a stale collection-start time.
       requireSuccess(response, clock());
     } catch (error) {
@@ -334,16 +355,48 @@ export async function fetchXpmCatalogue(
         'XPM returned duplicate job identities or numbers.',
         502,
       );
-    if (!clientIds.has(job.clientUuid))
-      throw new XpmReadProblem(
-        'CATALOGUE_UNRESOLVED_CLIENT',
-        'A current job refers to a client outside this client snapshot. Resolve that coverage before staging.',
-        502,
-      );
     jobIds.add(job.jobUuid);
     jobNumbers.add(job.jobNumber);
     currentJobs.push(job);
   }
+
+  const missingJobs = currentJobs.filter((job) => !clientIds.has(job.clientUuid));
+  const missingIds = [...new Set(missingJobs.map((job) => job.clientUuid))];
+  if (missingIds.length && input.scopeProfile !== 'runtime')
+    throw new XpmReadProblem(
+      'CATALOGUE_UNRESOLVED_CLIENT',
+      'A current job refers to a client outside this client snapshot. Resolve that coverage before staging.',
+      502,
+    );
+  if (
+    missingIds.length > MAX_PARENT_LOOKUPS ||
+    (missingIds.length > 0 &&
+      (requests + missingIds.length > limits.maxClientPages + 1 ||
+        clients.length + missingIds.length > limits.maxClients))
+  )
+    coverageProblem(missingJobs, 'Individual verification would exceed the bounded read limits.');
+
+  // Only a validated job parent UUID may determine a supplemental read.
+  // Never infer a client from the job label or expose an archived client as active.
+  for (const id of missingIds) {
+    const url = new URL(id, CLIENT_DETAIL_URL);
+    url.searchParams.set('fields', CLIENT_FIELDS);
+    const detail = await get(url.toString(), true);
+    const affected = missingJobs.filter((job) => job.clientUuid === id);
+    if (!record(detail) || detail.status !== 'OK' || !record(detail.client))
+      coverageProblem(affected, 'XPM did not confirm the missing client by UUID.');
+    keys(detail, ['status', 'client']);
+    const item = detail.client;
+    keys(item, CLIENT_KEYS);
+    if (uuid(item.uuid) !== id)
+      coverageProblem(affected, 'The individual client response did not match the requested UUID.');
+    if (item.isArchived !== 'No' || item.isDeleted !== 'No')
+      coverageProblem(affected, 'The individual client is archived, deleted or not confirmed active.');
+    const client = parseClient(item);
+    clientIds.add(client.clientUuid);
+    clients.push(client);
+  }
+
   return Object.freeze({
     schemaVersion: 1,
     source: 'xpm',
@@ -358,6 +411,7 @@ export async function fetchXpmCatalogue(
     startedAt,
     completedAt: clock(),
     clientPages,
+    supplementalClientReads: missingIds.length,
     requests,
     responseBytes,
     clients: Object.freeze(clients),

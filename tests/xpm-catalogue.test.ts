@@ -6,6 +6,7 @@ import {
 } from '../server/xpm-catalogue/catalogue';
 import type { CatalogueAuth, CatalogueLimits } from '../server/xpm-catalogue/types';
 import { XPM_READ_SCOPES } from '../server/xpm-read/types';
+import { XPM_SCOPES } from '../server/xpm/types';
 
 const CLIENT_URL = 'https://api.xero.com/practicemanager/3.1/client.api/paged-list';
 const JOB_URL = 'https://api.xero.com/practicemanager/3.1/job.api/current';
@@ -378,6 +379,55 @@ describe('XPM catalogue field and reference validation', () => {
     );
     await expect(collect(fetcher)).rejects.toMatchObject({ code: 'CATALOGUE_UNRESOLVED_CLIENT' });
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('verifies missing runtime parents individually without inferring their identity', async () => {
+    const current = jobs([
+      job({ client: { uuid: CLIENT_B, name: 'Job label only' } }),
+      job({ id: 'J000232', uuid: JOB_B, client: { uuid: CLIENT_B, name: 'Other label' } }),
+    ]);
+    const fetcher = provider(page(), current, { status: 'OK', client: client(CLIENT_B) });
+    const runtime = { ...auth, scopes: XPM_SCOPES, scopeProfile: 'runtime' as const };
+    const result = await fetchXpmCatalogue(runtime, {
+      fetcher,
+      clock: () => NOW,
+      limits: { pageSize: 2 },
+    });
+    expect(result.clients.map((row) => row.clientUuid)).toEqual([CLIENT_A, CLIENT_B]);
+    expect(result.supplementalClientReads).toBe(1);
+    expect(result.requests).toBe(3);
+    const url = new URL(String(fetcher.mock.calls[2][0]));
+    expect(url.origin + url.pathname).toBe(
+      `https://api.xero.com/practicemanager/3.1/client.api/get/${CLIENT_B}`,
+    );
+    expect(url.searchParams.get('fields')).toBe(CLIENT_FIELDS);
+    expect(fetcher.mock.calls[2][1]).toMatchObject({ method: 'GET', redirect: 'manual' });
+  });
+
+  it('blocks staging if a missing parent cannot be confirmed active and exact', async () => {
+    const runtime = { ...auth, scopes: XPM_SCOPES, scopeProfile: 'runtime' as const };
+    const current = jobs([job({ client: { uuid: CLIENT_B, name: 'Private client label' } })]);
+    const details = [
+      { status: 'OK', client: client(CLIENT_B, { isArchived: 'Yes' }) },
+      { status: 'OK', client: client(CLIENT_B, { isDeleted: 'Yes' }) },
+      { status: 'OK', client: client(CLIENT_B, { isArchived: undefined }) },
+      { status: 'OK', client: client(CLIENT_A) },
+      { status: 'ERROR' },
+      new Response(null, { status: 404 }),
+    ];
+    for (const detail of details) {
+      const fetcher = provider(page(), current, detail);
+      const failed = fetchXpmCatalogue(runtime, { fetcher, limits: { pageSize: 2 } });
+      await expect(failed).rejects.toMatchObject({
+        code: 'CATALOGUE_UNRESOLVED_CLIENT',
+        message: expect.stringContaining('J000159'),
+      });
+      await expect(failed).rejects.not.toHaveProperty(
+        'message',
+        expect.stringContaining('Private client label'),
+      );
+      expect(fetcher).toHaveBeenCalledTimes(3);
+    }
   });
 
   it('enforces a separate current-job count bound without truncating', async () => {
