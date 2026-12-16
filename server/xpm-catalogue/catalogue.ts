@@ -391,7 +391,7 @@ export async function fetchXpmCatalogue(
     if (uuid(item.uuid) !== id)
       coverageProblem(affected, 'The individual client response did not match the requested UUID.');
     if (item.isArchived !== 'No' || item.isDeleted !== 'No')
-      coverageProblem(affected, 'The individual client is archived, deleted or not confirmed active.');
+      coverageProblem(affected, 'The client is archived, deleted or not confirmed active.');
     const client = parseClient(item);
     clientIds.add(client.clientUuid);
     clients.push(client);
