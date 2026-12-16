@@ -21,6 +21,7 @@ import type {
   ReconcileCatalogueInput,
 } from '../server/xpm-catalogue/runtime-types';
 import { catalogueSource } from '../server/xpm-catalogue/source';
+import { parseReconciliation } from '../src/xpm-catalogue-reconciliation';
 import { xpmCatalogueRoutes } from '../worker/xpm-catalogue-routes';
 
 const NOW = Date.parse('2026-12-16T01:00:00Z');
@@ -604,6 +605,83 @@ describe('bulk reconciliation HTTP boundary', () => {
     Cookie: 'timekeeper.csrf=synthetic',
     'x-csrf-token': 'synthetic',
   };
+  it('resumes and saves staged XPM GUIDs without requiring RFC version or variant bits', async () => {
+    const client = '00000001-0000-9000-8000-000000000001';
+    const job = '00000002-0000-4000-7000-000000000001';
+    const run = await stage(
+      [{ id: client }, { id: CLIENT, name: 'Already reviewed' }],
+      [{ id: job, parent: client }],
+    );
+    await manual(run, [{ kind: 'client', xpmUuid: CLIENT, action: 'create' }]);
+    const url = `https://runtime.example.test/api/xpm-catalogue/runs/${run}`;
+    const read = async () => {
+      const response = await app().request(`${url}/reconciliation`, {}, bindings());
+      expect(response.status).toBe(200);
+      return parseReconciliation(await response.json());
+    };
+    const first = await read();
+    expect(first.counts.client).toMatchObject({ new: 1, reviewed: 1 });
+    expect(first.counts.job.parent_pending).toBe(1);
+    const next = await app().request(`${url}/items?kind=client&after=${client}`, {}, bindings());
+    expect(await next.json()).toMatchObject({ items: [{ xpmUuid: CLIENT }] });
+
+    const saved = await app().request(
+      `${url}/reconcile`,
+      { method: 'POST', headers, body: JSON.stringify(body(first, 'client', 'create')) },
+      bindings(),
+    );
+    expect(saved.status).toBe(200);
+    const second = await read();
+    expect(second.counts.job.new).toBe(1);
+    const mapped = await app().request(
+      `${url}/mappings`,
+      {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          expectedReviewRevision: second.reviewRevision,
+          mappings: [{ kind: 'job', xpmUuid: job, action: 'create' }],
+        }),
+      },
+      bindings(),
+    );
+    expect(mapped.status).toBe(200);
+    expect((await read()).counts.job.reviewed).toBe(1);
+  });
+
+  it('rejects malformed XPM identifiers and keeps local UUID validation strict', async () => {
+    const run = await stage();
+    const root = 'https://runtime.example.test/api/xpm-catalogue';
+    const url = `${root}/runs/${run}`;
+    const guid = '00000001-0000-9000-8000-000000000001';
+    const plan = await analyze(run);
+    const malformed = guid.slice(1);
+    const item = plan.items[0];
+    expect(() =>
+      parseReconciliation({ ...plan, items: [{ ...item, xpmUuid: malformed }] }),
+    ).toThrow();
+    expect(() => parseReconciliation({ ...plan, runId: guid })).toThrow();
+    expect(() =>
+      parseReconciliation({
+        ...plan,
+        items: [{ ...item, decision: { action: 'create', localId: guid } }],
+      }),
+    ).toThrow();
+    const local = await app().request(`${root}/local?kind=client&after=${guid}`, {}, bindings());
+    expect(local.status).toBe(400);
+    const invalid = await app().request(
+      `${url}/reconcile`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body(plan, 'client', 'create', [malformed])),
+      },
+      bindings(),
+    );
+    expect(invalid.status).toBe(400);
+    expect((await catalogueRun(bindings(), actor, run)).reviewRevision).toBe(0);
+  });
+
   it('requires admin identity, CSRF, enabled gates and strict body fields', async () => {
     const run = await stage();
     const url = `https://runtime.example.test/api/xpm-catalogue/runs/${run}`;

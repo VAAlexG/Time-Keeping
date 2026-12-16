@@ -37,8 +37,9 @@ const reconciliationSchema = z.object({
     .array(
       z.object({
         kind: z.enum(['client', 'job']),
-        xpmUuid: uuid,
-        parentUuid: uuid.nullable(),
+        // XPM catalogue GUIDs can use non-RFC version and variant bits.
+        xpmUuid: z.guid(),
+        parentUuid: z.guid().nullable(),
         data: z.object({
           name: z.string().max(240),
           clientCode: z.string().nullable().optional(),
