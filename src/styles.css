@@ -1788,7 +1788,7 @@ nav button.selected {
   font-size: 0.85rem;
   text-decoration: line-through;
 }
-@media (max-width: 1050px) {
+@media (max-width: 1550px) {
   .app-header {
     flex-wrap: wrap;
     gap: 8px;
@@ -1802,8 +1802,14 @@ nav button.selected {
   nav {
     order: 3;
     width: 100%;
-    height: 38px;
+    min-height: 38px;
+    overflow-x: auto;
   }
+  nav button {
+    white-space: nowrap;
+  }
+}
+@media (max-width: 1050px) {
   .work-fields {
     grid-template-columns: repeat(6, minmax(0, 1fr));
   }

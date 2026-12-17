@@ -11,18 +11,20 @@ Apply the additive D1 migrations in numerical order before enabling the runtime 
 - `0014_xpm_catalogue_runtime.sql`: source control, staged catalogue reviews, durable identity crosswalks and source-switch guards.
 - `0015_xpm_time_delivery.sql`: explicit staff/task mappings, paused time control, immutable approvals, single-attempt deliveries, receipts and audit history.
 - `0016_xpm_runtime_authorisation.sql`: separate runtime OAuth state and encrypted connection storage.
+- `0017_xpm_client_groups.sql` adds the [client group directory](xpm-client-groups.md), scoped to the selected practice and connection revision.
+- `0018_xpm_group_pilots.sql` isolates test entries for the [private group pilot](xpm-client-groups.md#private-test-pilot). The production hostname cannot use this mode.
 
 The existing database binding and deployment name in the repository describe the existing app. An isolated validation deployment needs its own explicitly reviewed Worker name, D1 binding, Access audience, callback and delivery settings. Do not reuse the original proof deployment's inline commands for this app.
 
-| Setting                 | Purpose                                                  | Initial value                                     |
-| ----------------------- | -------------------------------------------------------- | ------------------------------------------------- |
-| `XPM_ENABLED`           | Allows the separate runtime connection flow              | `false`                                           |
-| `XPM_CATALOGUE_ENABLED` | Allows staging, mapping and explicit catalogue promotion | `false`                                           |
-| `XPM_TIME_ENABLED`      | Allows staff/task review and explicit time operations    | `false`                                           |
-| `XPM_CLIENT_ID`         | Client for the runtime consent                           | Configure on the Worker                           |
-| `XPM_CLIENT_SECRET`     | Runtime client credential                                | Worker secret                                     |
-| `XPM_TOKEN_KEY`         | Independent 32-byte base64 encryption key                | Worker secret                                     |
-| `XPM_REDIRECT_URI`      | Exact registered callback                                | `https://<runtime-origin>/api/xpm/oauth/callback` |
+| Setting                 | Purpose                                               | Initial value                                     |
+| ----------------------- | ----------------------------------------------------- | ------------------------------------------------- |
+| `XPM_ENABLED`           | Allows the separate runtime connection flow           | `false`                                           |
+| `XPM_CATALOGUE_ENABLED` | Enables group reads, staging, mapping and promotion   | `false`                                           |
+| `XPM_TIME_ENABLED`      | Allows staff/task review and explicit time operations | `false`                                           |
+| `XPM_CLIENT_ID`         | Client for the runtime consent                        | Configure on the Worker                           |
+| `XPM_CLIENT_SECRET`     | Runtime client credential                             | Worker secret                                     |
+| `XPM_TOKEN_KEY`         | Independent 32-byte base64 encryption key             | Worker secret                                     |
+| `XPM_REDIRECT_URI`      | Exact registered callback                             | `https://<runtime-origin>/api/xpm/oauth/callback` |
 
 Keep runtime secrets out of client builds, command fields, logs and browser responses. The independent encryption key and the `timekeeper:xpm:tenant:<uuid>:v1` context separate runtime credentials from the earlier proof storage. Do not populate runtime credentials by copying encrypted proof rows.
 

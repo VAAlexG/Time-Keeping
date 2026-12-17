@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import XpmPilot from './XpmPilot';
+import XpmGroups from './XpmGroups';
+import type { GroupOption } from '../server/xpm-groups/types';
 import XpmReadSetup from './XpmReadSetup';
 import XpmRuntimeSetup from './XpmRuntimeSetup';
 import {
@@ -49,6 +52,8 @@ type View =
   | 'priorities'
   | 'schedule'
   | 'reports'
+  | 'groups'
+  | 'pilot'
   | 'billing'
   | 'xpm'
   | 'projects'
@@ -319,6 +324,27 @@ function WorkFields({
   historicalEntry?: Entry | null;
 }) {
   const [clientSearch, setClientSearch] = useState('');
+  const [groupId, setGroupId] = useState('');
+  const [options, setOptions] = useState<GroupOption[]>([]);
+  const [filterError, setFilterError] = useState('');
+  const group = options.find((item) => item.uuid === groupId);
+  useEffect(() => {
+    setOptions([]);
+    setGroupId('');
+    if (catalog.source !== 'xpm') return;
+    let current = true;
+    api<{ groups: GroupOption[]; generation: number | null }>('/api/xpm-groups/options')
+      .then((result) => {
+        if (current && result.generation === catalog.generation) setOptions(result.groups);
+      })
+      .catch(() => {
+        if (current)
+          setFilterError('Group filters are unavailable. You can still search for a client.');
+      });
+    return () => {
+      current = false;
+    };
+  }, [catalog.source, catalog.tenantId, catalog.generation]);
   const [matchedClients, setMatchedClients] = useState(catalog.clients);
   const [matchedJobs, setMatchedJobs] = useState(catalog.jobs);
   const [xeroOptions, setXeroOptions] = useState<XeroWorkOptions | null>(null);
@@ -326,21 +352,39 @@ function WorkFields({
   const [xeroError, setXeroError] = useState('');
   useEffect(() => {
     const query = clientSearch.trim();
-    if (query.length < 2) {
+    if (!group && query.length < 2) {
       setMatchedClients(catalog.clients);
       return;
     }
     let current = true;
     const timer = window.setTimeout(() => {
-      api<Catalog>(`/api/catalog?search=${encodeURIComponent(query)}`)
-        .then((result) => current && setMatchedClients(result.clients))
-        .catch(() => current && setMatchedClients(catalog.clients));
+      const params = new URLSearchParams({ search: query });
+      if (group) params.set('groupId', group.uuid);
+      api<Catalog>(`/api/catalog?${params}`)
+        .then((result) => {
+          if (!current) return;
+          if (
+            group &&
+            (result.generation !== catalog.generation || result.tenantId !== catalog.tenantId)
+          ) {
+            setMatchedClients([]);
+            setFilterError('Client options changed. Refresh this page.');
+            return;
+          }
+          setMatchedClients(result.clients);
+          setFilterError('');
+        })
+        .catch(() => {
+          if (!current) return;
+          setMatchedClients(group ? [] : catalog.clients);
+          if (group) setFilterError('The group could not be loaded. Refresh or choose all groups.');
+        });
     }, 250);
     return () => {
       current = false;
       window.clearTimeout(timer);
     };
-  }, [catalog.clients, clientSearch]);
+  }, [catalog.clients, catalog.tenantId, catalog.generation, clientSearch, group]);
   useEffect(() => {
     setMatchedJobs(catalog.jobs);
     if (value.workType !== 'client' || !value.clientId) return;
@@ -395,7 +439,12 @@ function WorkFields({
       });
     }
   }, [catalog.source, onChange, value, xeroOptions]);
-  const clients = useMemo(() => matchedClients, [matchedClients]);
+  const clients = useMemo(() => {
+    if (!group) return matchedClients;
+    const ids = new Set(group.clientIds);
+    return matchedClients.filter((client) => ids.has(client.id));
+  }, [matchedClients, group]);
+  const selectedClient = catalog.clients.find((item) => item.id === value.clientId);
   const jobs = useMemo(
     () => matchedJobs.filter((job) => job.clientId === value.clientId),
     [matchedJobs, value.clientId],
@@ -459,8 +508,29 @@ function WorkFields({
       </fieldset>
       {value.workType === 'client' ? (
         <>
+          {options.length > 0 && (
+            <label>
+              Client group
+              <select
+                value={groupId}
+                onChange={(event) => {
+                  setGroupId(event.target.value);
+                  setClientSearch('');
+                  setFilterError('');
+                }}
+              >
+                <option value="">All groups</option>
+                {options.map((item) => (
+                  <option key={item.uuid} value={item.uuid}>
+                    {item.name} ({item.clientIds.length})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label>
             Client
+            {filterError && <span role="status">{filterError}</span>}
             <input
               className="catalog-search"
               value={clientSearch}
@@ -474,13 +544,15 @@ function WorkFields({
               required
             >
               <option value="">Choose client</option>
-              {historicalEntry?.clientId === value.clientId &&
-                value.clientId &&
-                !clients.some((client) => client.id === value.clientId) && (
-                  <option value={value.clientId}>
-                    {historicalEntry.clientName} (historical entry)
-                  </option>
-                )}
+              {value.clientId && !clients.some((client) => client.id === value.clientId) && (
+                <option value={value.clientId}>
+                  {selectedClient?.name ??
+                    (historicalEntry?.clientId === value.clientId
+                      ? historicalEntry.clientName
+                      : 'Current client')}
+                  {selectedClient ? ' (outside filter)' : ' (current selection)'}
+                </option>
+              )}
               {clients.map((client) => (
                 <option key={client.id} value={client.id}>
                   {client.name}
@@ -4236,6 +4308,16 @@ export default function App() {
             ))
         )
           setView('xpm');
+        else if (
+          result.user.canViewGroups &&
+          new URLSearchParams(window.location.search).get('setup') === 'xpm-groups'
+        )
+          setView('groups');
+        else if (
+          result.user.canUsePilot &&
+          new URLSearchParams(window.location.search).get('setup') === 'xpm-pilot'
+        )
+          setView('pilot');
       })
       .catch((caught) =>
         setError(
@@ -4244,15 +4326,16 @@ export default function App() {
       )
       .finally(() => setSessionLoading(false));
   }, []);
+  const inPilot = view === 'pilot' && user?.canUsePilot === true;
   useEffect(() => {
-    if (user?.role === 'admin' && deploymentMode !== 'xpm-read-test')
+    if (!inPilot && user?.role === 'admin' && deploymentMode !== 'xpm-read-test')
       api<{ users: SignedInUser[] }>('/api/users')
         .then((result) => setUsers(result.users))
         .catch(() => undefined);
-  }, [user, deploymentMode]);
+  }, [user, deploymentMode, inPilot]);
   useEffect(() => {
-    if (csrf && deploymentMode !== 'xpm-read-test') void refresh();
-  }, [csrf, deploymentMode, refresh]);
+    if (!inPilot && csrf && deploymentMode !== 'xpm-read-test') void refresh();
+  }, [csrf, deploymentMode, refresh, inPilot]);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
@@ -4354,6 +4437,8 @@ export default function App() {
   if (!setupOnly) {
     if (user.canManageSchedule) views.push('schedule');
     if (user.canViewReports) views.push('reports');
+    if (user.canViewGroups) views.push('groups');
+    if (user.canUsePilot) views.push('pilot');
     if (user.canReviewBilling || user.role === 'admin') views.push('billing');
   }
   if (user.role === 'admin') {
@@ -4366,6 +4451,8 @@ export default function App() {
     priorities: 'Priorities',
     schedule: 'Schedule',
     reports: 'Reports',
+    groups: 'Client groups',
+    pilot: 'Pilot mode',
     billing:
       dashboard?.catalog.source === 'xpm' ? 'Previous Projects deliveries' : 'Billing review',
     xpm: 'Practice Manager',
@@ -4387,7 +4474,18 @@ export default function App() {
             <button
               key={item}
               className={view === item ? 'selected' : ''}
-              onClick={() => setView(item)}
+              disabled={item === 'pilot' && dialogOpen}
+              onClick={() => {
+                if (item === 'pilot' || view === 'pilot') {
+                  const url = new URL(window.location.href);
+                  if (item === 'pilot') url.searchParams.set('setup', 'xpm-pilot');
+                  else if (item === 'groups') url.searchParams.set('setup', 'xpm-groups');
+                  else if (item === 'xpm') url.searchParams.set('setup', 'xpm-runtime');
+                  else url.searchParams.delete('setup');
+                  window.history.replaceState(null, '', url);
+                }
+                setView(item);
+              }}
             >
               {viewLabels[item]}
             </button>
@@ -4395,7 +4493,7 @@ export default function App() {
         </nav>
         <div className="header-actions">
           <span className="signed-in-user">{user.displayName}</span>
-          {!setupOnly && (
+          {!setupOnly && view !== 'pilot' && (
             <button className="button primary compact" onClick={openNew}>
               + Add time
             </button>
@@ -4419,7 +4517,11 @@ export default function App() {
         {amendmentWindow && (view === 'dashboard' || view === 'history') && (
           <AmendmentWindowBanner window={amendmentWindow} onAddTime={openAmendmentNew} />
         )}
-        {view === 'xpm' && user.role === 'admin' ? (
+        {view === 'pilot' && user.canUsePilot && !setupOnly ? (
+          <XpmPilot csrf={csrf} />
+        ) : view === 'groups' && user.canViewGroups && !setupOnly ? (
+          <XpmGroups csrf={csrf} isAdmin={user.role === 'admin'} showPilot={user.canUsePilot} />
+        ) : view === 'xpm' && user.role === 'admin' ? (
           setupOnly || new URLSearchParams(window.location.search).get('setup') === 'xpm-read' ? (
             <XpmReadSetup csrf={csrf} />
           ) : (
@@ -4502,7 +4604,7 @@ export default function App() {
           </details>
         )}
       </main>
-      {dialogOpen && dashboard && (
+      {!inPilot && dialogOpen && dashboard && (
         <EntryDialog
           entry={editing}
           amendmentWindow={entryAmendmentWindow}

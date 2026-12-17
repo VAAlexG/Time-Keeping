@@ -1,0 +1,41 @@
+# XPM client groups
+
+Open **Client groups** or `/?setup=xpm-groups` with an administrator or reporting account. An administrator starts the first **Sync groups from Xero**. Later visits by an administrator refresh a snapshot at least 24 hours old. **Refresh** rereads Timekeeper. **Sync groups from Xero** requests the current directory from Xero, for example after archiving clients. No cron or catalogue approval is involved.
+
+The default view includes every group, including empty ones, and members found on Xero’s active client list. Group details can also include people or businesses outside that list. Include those members to inspect all memberships or report their historical time. Absence from the active list does not confirm why a client is missing.
+
+Search a client or group name, choose a group, or browse the members in the directory. Searching finds whole groups so that subtotals do not silently lose members. The CSV contains the visible groups, including empty groups, each membership and link status. Treat this export as client data.
+
+## Time reporting
+
+**Time report** accepts 1–366 inclusive Brisbane dates and starts at month to date. It applies the latest synced membership to the chosen period. It cannot reconstruct former memberships or show time from a client that has since left all selected groups.
+
+Only established client UUID links in the selected practice count. A dash means unlinked or unavailable. A linked client with no completed entries shows zero. Historical entries of inactive linked clients still count while the client remains a group member. The report clips completed client work at the date boundaries, excludes running timers and draft amendments, and splits billable and non-billable time. It does not import time or submit entries.
+
+A shared client appears in each group subtotal. The combined total counts its time once. The CSV includes its numeric values on the first visible membership and identifies that group on the other rows.
+
+The time-entry group filter appears with a promoted XPM catalogue and active linked members. Staff only receive groups with selectable clients and their local IDs. Search narrows the selection before display limits. A group is a filter. Entries still refer to actual clients and jobs. Changing the filter preserves the current draft selection.
+
+## Private test pilot
+
+On the private test site, choose **Pilot mode** or open `/?setup=xpm-pilot` as an administrator.
+
+1. Choose a group or search the saved directory. Select up to ten active clients. You can select members of different groups.
+2. Choose a selected client and enter a Brisbane start date, time and duration in minutes, or start the pilot timer. Choose billable or non-billable time. Use test notes only.
+3. Open **Pilot group report** and set the group and dates. Completed pilot time appears immediately for the applied period. The report uses the latest saved memberships. A shared client counts once in the combined total. **Download pilot CSV** exports the filtered totals with a pilot label.
+4. **All entries** shows your pilot time across dates, including clients that have since left their groups. Delete an incorrect entry and enter its replacement. **Reset my pilot** clears your own test entries, running timer and selections after confirmation.
+
+Each administrator has an independent pilot with up to 250 entries. Manual durations can be 1–1,440 minutes. Entries cannot overlap. A timer keeps running across reloads until stopped or removed. A client with pilot entries must have those entries removed before deselection. If a save is interrupted, refresh to check its result before acting again.
+
+The pilot reads the saved group snapshot. Opening, recording and reporting in the pilot require no Xero requests. They cannot stage links, submit time, close a period, bill, send emails or promote pilot entries. The normal reports and timesheets remain separate. The pilot intentionally bypasses job selection. Validate real classifications and delivery separately before a production rollout.
+
+The pilot API requires the private test origin and matching runtime callback, administrator access, a connected practice, an existing directory, and enabled runtime and catalogue flags. Time delivery, Projects, consent reset and the read proof must all be off. The read-proof Worker denies the route. Writes require CSRF and current connection, directory and administrator revisions. Migration `0018_xpm_group_pilots.sql` adds one isolated pilot document per administrator and removes all pilot data when the grant is retired. A normal token refresh preserves it. Roll back to the previous private Worker to disable the pilot while retaining the additive migration.
+
+## Operations
+
+- Apply `0017_xpm_client_groups.sql` to the intended D1 database before deploying. It adds one bounded snapshot and a trigger that retires the directory on grant change, disconnect or required reconnect. Token refresh keeps the snapshot. Roll back by returning to the previous Worker version and retaining the additive migration.
+- The runtime requires `XPM_ENABLED` and `XPM_CATALOGUE_ENABLED`. The read-proof Worker cannot access the routes. The [XPM group API](https://developer.xero.com/documentation/api/practice-manager-3-1/client-groups/) uses the existing runtime client read grant.
+- The administrator POST requires the current session CSRF token and connection and directory revisions. Timekeeper checks the selected practice, then reads the list and every detail with up to three simultaneous reads. The five-minute lease expires after an interrupted request. A complete snapshot replaces the previous one atomically only under the original connection, lease and revision.
+- When at least one member is present, sync independently reads the complete XPM active client list through the existing bounded client reader. Up to 50 pages of 200 clients are supported. Only each member’s presence on this list is retained. No job request, catalogue staging or change to client links occurs. A failed page invalidates the whole sync.
+- The directory stores group and member names, UUIDs and active list status with sync metadata. Group read limits are 40 groups, 10,000 memberships, 2 MiB per response, 8 MiB in total and 1.5 MiB stored. Over-limit, malformed, partial or failed reads leave the previous snapshot intact while the grant remains valid. Respect the provider retry time, then refresh before starting another sync.
+- Verify the intended profile, binding, Access challenge, checks and dry run before release. Compare counts per group with Partner Hub, including empty groups. Check an unlinked member and a linked member with known completed time where available. Confirm the selected practice, catalogue generation, saved review, links and deliveries are unchanged. Never put directory data or credentials in logs or fixtures.
