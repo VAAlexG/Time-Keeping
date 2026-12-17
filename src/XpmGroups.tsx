@@ -1,0 +1,515 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ClientGroup, GroupReport, GroupTime } from '../server/xpm-groups/types';
+import { api, ApiError } from './api';
+import { formatDate, formatDuration, formatTime } from './format';
+import {
+  autoSyncDue,
+  groupCsv,
+  groupTotals,
+  matchingGroups,
+  matchesName,
+  monthToDate,
+  rangeError,
+  type GroupRange,
+} from './xpm-groups-report';
+import './xpm-groups.css';
+
+type Props = { csrf: string; isAdmin: boolean; onSynced?: () => void };
+type Time = Omit<GroupTime, 'localId'> | null;
+
+function downloadCsv(groups: ClientGroup[], range: GroupRange) {
+  const file = new Blob(['\uFEFF', groupCsv(groups, range)], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(file);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `client-groups-${range.from}-to-${range.to}.csv`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function syncLabel({ enabled, connectionRevision, syncedAt }: GroupReport) {
+  if (!enabled) return 'Group sync is turned off for this deployment.';
+  if (connectionRevision === null)
+    return 'Connect a practice in Practice Manager to sync client groups.';
+  if (syncedAt === null) return 'No groups have been synced for this practice yet.';
+  const date = new Date(syncedAt).toISOString();
+  return `Last sync ${formatDate(date)} at ${formatTime(date)} Brisbane`;
+}
+
+async function readGroups({ from, to }: GroupRange) {
+  return api<GroupReport>(`/api/xpm-groups?${new URLSearchParams({ from, to })}`, {
+    cache: 'no-store',
+    redirect: 'error',
+  });
+}
+
+function useGroupReport({ csrf, isAdmin, onSynced }: Props) {
+  const [report, setReport] = useState<GroupReport | null>(null);
+  const [busy, setBusy] = useState<'load' | 'sync' | null>('load');
+  const [error, setError] = useState('');
+  const requests = useRef({ id: 0, checked: false }).current;
+  const synced = useRef(onSynced);
+  useEffect(() => {
+    synced.current = onSynced;
+  }, [onSynced]);
+
+  const load = useCallback(
+    async (range: GroupRange, action: 'open' | 'load' | 'sync', saved?: GroupReport) => {
+      const id = ++requests.id;
+      setBusy(action === 'sync' ? 'sync' : 'load');
+      setError('');
+      let syncing = false;
+      let committed = false;
+      try {
+        let data = saved ?? (await readGroups(range));
+        if (id !== requests.id) return;
+        const firstOpen = action === 'open' && !requests.checked;
+        requests.checked = true;
+        if (action === 'sync' || (firstOpen && autoSyncDue(data, isAdmin))) {
+          if (!isAdmin || !csrf || !data.enabled || data.connectionRevision === null) {
+            setReport(data);
+            return;
+          }
+          setReport(data);
+          setBusy('sync');
+          syncing = true;
+          const result = await api<{ success: true }>(
+            '/api/xpm-groups/sync',
+            {
+              method: 'POST',
+              redirect: 'error',
+              body: JSON.stringify({
+                expectedConnectionRevision: data.connectionRevision,
+                expectedRevision: data.revision,
+              }),
+            },
+            csrf,
+          );
+          if (result?.success !== true) throw new Error('Group sync was not confirmed.');
+          committed = true;
+          synced.current?.();
+          if (id !== requests.id) return;
+          data = await readGroups(range);
+        }
+        if (id === requests.id) setReport(data);
+      } catch (caught) {
+        if (id !== requests.id) return;
+        const message = caught instanceof ApiError ? caught.message : '';
+        if (
+          committed ||
+          !syncing ||
+          (caught instanceof ApiError && [401, 403, 409].includes(caught.status))
+        ) {
+          setReport(null);
+        }
+        setError(
+          committed
+            ? 'Groups synced. Refresh to load the new directory.'
+            : message ||
+                (syncing
+                  ? 'Sync could not be confirmed. Refresh before syncing again.'
+                  : 'Unable to load client groups. Refresh to try again.'),
+        );
+      } finally {
+        if (id === requests.id) setBusy(null);
+      }
+    },
+    [csrf, isAdmin, requests],
+  );
+
+  useEffect(() => {
+    void load(monthToDate(), 'open');
+    return () => {
+      requests.id++;
+    };
+  }, [load, requests]);
+  return { report, busy, error, load };
+}
+
+function displayName(name: string, query: string) {
+  return matchesName(name, query) ? <mark>{name}</mark> : name;
+}
+
+function TimeValues({ time }: { time: Time }) {
+  return (
+    <>
+      <span>
+        <small>Completed</small>
+        {time ? formatDuration(time.billableMs + time.nonBillableMs) : '—'}
+      </span>
+      <span>
+        <small>Billable</small>
+        {time ? formatDuration(time.billableMs) : '—'}
+      </span>
+      <span>
+        <small>Non-billable</small>
+        {time ? formatDuration(time.nonBillableMs) : '—'}
+      </span>
+    </>
+  );
+}
+
+export function GroupHours({ groups, search = '' }: { groups: ClientGroup[]; search?: string }) {
+  const totals = groupTotals(groups);
+  return (
+    <div className="xg-hours">
+      <div className="xg-time-row xg-total">
+        <div>
+          <strong>{groups.length === 1 ? groups[0].name : `${groups.length} groups`}</strong>
+          <small>
+            {totals.linked} of {totals.members} clients linked
+            {totals.time &&
+              ` · ${totals.time.entryCount} completed ${totals.time.entryCount === 1 ? 'entry' : 'entries'}`}
+          </small>
+        </div>
+        <TimeValues time={totals.time} />
+      </div>
+      <p className="xg-note">
+        {!totals.time && 'No clients in this selection are linked to Timekeeper. '}
+        The report uses current group membership. It includes completed Timekeeper entries for
+        linked clients and excludes draft amendments.
+        {totals.linked < totals.members &&
+          ' A dash means time is unavailable for an unlinked client.'}
+        {totals.memberships > totals.members &&
+          ' Shared clients appear in each group and count once in the combined total.'}
+      </p>
+      {groups.map((group) => {
+        const { linked, time } = groupTotals([group]);
+        return (
+          <details
+            key={group.uuid}
+            open={
+              groups.length === 1 ||
+              group.clients.some((client) => matchesName(client.name, search))
+            }
+          >
+            <summary className="xg-time-row">
+              <div>
+                <strong>{displayName(group.name, search)}</strong>
+                <small>
+                  {linked} of {group.clients.length} linked
+                </small>
+              </div>
+              <TimeValues time={time} />
+            </summary>
+            {group.clients.length === 0 && <p className="xg-note">No members in this group.</p>}
+            {group.clients.map((client) => (
+              <div key={client.uuid} className="xg-time-row xg-member">
+                <div>
+                  {displayName(client.name, search)}
+                  <small>
+                    {client.time
+                      ? `${client.time.entryCount} ${client.time.entryCount === 1 ? 'entry' : 'entries'}`
+                      : 'Unlinked'}
+                  </small>
+                </div>
+                <TimeValues time={client.time} />
+              </div>
+            ))}
+          </details>
+        );
+      })}
+    </div>
+  );
+}
+
+export function GroupDirectory({
+  groups,
+  search = '',
+  viewTime,
+}: {
+  groups: ClientGroup[];
+  search?: string;
+  viewTime: (id: string) => void;
+}) {
+  return (
+    <div className="xg-directory">
+      {groups.map((group) => {
+        const { linked, members } = groupTotals([group]);
+        return (
+          <article key={group.uuid}>
+            <div>
+              <h3>{displayName(group.name, search)}</h3>
+              <p>
+                {members} {members === 1 ? 'client' : 'clients'} · {linked} linked
+              </p>
+              <button
+                type="button"
+                className="link-button"
+                aria-label={`View time for ${group.name}`}
+                onClick={() => viewTime(group.uuid)}
+              >
+                View time <span aria-hidden="true">→</span>
+              </button>
+            </div>
+            {members ? (
+              <ul>
+                {group.clients.map((client) => (
+                  <li key={client.uuid}>
+                    {displayName(client.name, search)}
+                    {linked > 0 && linked < members && (
+                      <small className={client.time ? 'is-linked' : ''}>
+                        {client.time ? 'Linked' : 'Unlinked'}
+                      </small>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p>No members in this group.</p>
+            )}
+          </article>
+        );
+      })}
+    </div>
+  );
+}
+
+export default function XpmGroups(props: Props) {
+  const { isAdmin, csrf } = props;
+  const { report, busy, error, load } = useGroupReport(props);
+  const [search, setSearch] = useState('');
+  const [groupId, setGroupId] = useState('');
+  const [showTime, setShowTime] = useState(false);
+  const tools = useRef<HTMLDivElement>(null);
+  const [dates, setDates] = useState(() => monthToDate());
+  const groups = useMemo(() => {
+    const collator = new Intl.Collator('en-AU', { sensitivity: 'base', numeric: true });
+    const byName = (a: { name: string }, b: { name: string }) => collator.compare(a.name, b.name);
+    return (report?.groups ?? [])
+      .map((group) => ({ ...group, clients: [...group.clients].sort(byName) }))
+      .sort(byName);
+  }, [report]);
+  const selected = groups.some((group) => group.uuid === groupId) ? groupId : '';
+  const visible = useMemo(
+    () => matchingGroups(groups, selected, search),
+    [groups, selected, search],
+  );
+  const totals = useMemo(() => groupTotals(groups), [groups]);
+  const changed = dates.from !== report?.from || dates.to !== report?.to;
+  const validation = rangeError(dates);
+  const canSync = report?.enabled && report.connectionRevision !== null;
+  const hasSnapshot = report && report.syncedAt !== null;
+  const filtered = !!search.trim() || !!selected;
+  return (
+    <section className="panel xpm-groups" aria-labelledby="xg-title">
+      <header>
+        <div>
+          <p className="eyebrow">Xero Practice Manager</p>
+          <h2 id="xg-title">Client groups</h2>
+          <p role="status" className="xg-note">
+            {busy === 'sync'
+              ? 'Syncing groups and members from Xero…'
+              : busy === 'load'
+                ? 'Loading client groups…'
+                : report && syncLabel(report)}
+          </p>
+        </div>
+        <div className="xg-actions">
+          <button
+            className="button secondary"
+            type="button"
+            disabled={!!busy}
+            onClick={() =>
+              void load(showTime && !validation ? dates : (report ?? monthToDate()), 'load')
+            }
+          >
+            Refresh
+          </button>
+          {isAdmin && (
+            <button
+              className="button primary"
+              type="button"
+              disabled={!!busy || !csrf || !canSync}
+              onClick={() => report && void load(report, 'sync', report)}
+            >
+              {busy === 'sync' ? 'Syncing…' : 'Sync groups from Xero'}
+            </button>
+          )}
+        </div>
+      </header>
+      {isAdmin && canSync && (
+        <p className="xg-note">
+          After the first sync, groups refresh when an administrator opens this page and the last
+          sync is at least 24 hours old.
+        </p>
+      )}
+      {error && (
+        <div role="alert" className="message error">
+          {error}
+        </div>
+      )}
+      {report && !hasSnapshot && canSync && (
+        <div className="xg-empty">
+          <h3>{isAdmin ? 'Sync your first group directory' : 'Waiting for the first sync'}</h3>
+          <p>
+            {isAdmin
+              ? 'Sync groups from Xero to see which clients belong to each group.'
+              : 'An administrator can sync the group directory from Xero.'}{' '}
+            Members appear even before the client catalogue is linked.
+          </p>
+        </div>
+      )}
+      {hasSnapshot && (
+        <>
+          <dl className="xg-counts">
+            <div>
+              <dt>Groups</dt>
+              <dd>{groups.length}</dd>
+            </div>
+            <div>
+              <dt>Unique clients</dt>
+              <dd>{totals.members}</dd>
+            </div>
+            <div>
+              <dt>Memberships</dt>
+              <dd>{totals.memberships}</dd>
+            </div>
+            <div>
+              <dt>Linked to Timekeeper</dt>
+              <dd>{totals.linked}</dd>
+            </div>
+          </dl>
+          {groups.length === 0 ? (
+            <p className="empty">Xero returned no client groups for this practice.</p>
+          ) : (
+            <>
+              <div className="xg-tools" ref={tools}>
+                <div className="xg-views" role="group" aria-label="Group view">
+                  <button type="button" aria-pressed={!showTime} onClick={() => setShowTime(false)}>
+                    Directory
+                  </button>
+                  <button type="button" aria-pressed={showTime} onClick={() => setShowTime(true)}>
+                    Time report
+                  </button>
+                </div>
+                <button
+                  className="button secondary compact"
+                  type="button"
+                  disabled={!visible.length || !!busy || (showTime && changed)}
+                  onClick={() => downloadCsv(visible, report)}
+                >
+                  Download CSV
+                </button>
+              </div>
+              <div className="xg-filters">
+                <label>
+                  Client group
+                  <select value={selected} onChange={(e) => setGroupId(e.target.value)}>
+                    <option value="">All groups</option>
+                    {groups.map((group) => (
+                      <option key={group.uuid} value={group.uuid}>
+                        {group.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Search groups or clients
+                  <input
+                    type="search"
+                    value={search}
+                    placeholder="Group or client name"
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                </label>
+              </div>
+              {showTime && (
+                <form
+                  className="xg-range"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!validation && !busy) void load(dates, 'load');
+                  }}
+                >
+                  <label>
+                    From (Brisbane)
+                    <input
+                      type="date"
+                      required
+                      value={dates.from}
+                      onChange={(e) => setDates({ ...dates, from: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    To (Brisbane)
+                    <input
+                      type="date"
+                      required
+                      value={dates.to}
+                      onChange={(e) => setDates({ ...dates, to: e.target.value })}
+                    />
+                  </label>
+                  <button
+                    className="button primary"
+                    disabled={!!validation || !!busy}
+                    type="submit"
+                  >
+                    Update report
+                  </button>
+                  {validation && (
+                    <small role="alert" className="field-help">
+                      {validation}
+                    </small>
+                  )}
+                </form>
+              )}
+              <div className="xg-results">
+                <strong aria-live="polite">
+                  {filtered ? `${visible.length} of ${groups.length} groups` : 'All groups'}
+                </strong>
+                {filtered && (
+                  <button
+                    type="button"
+                    className="link-button"
+                    onClick={() => {
+                      setGroupId('');
+                      setSearch('');
+                    }}
+                  >
+                    Clear filters
+                  </button>
+                )}
+                {search.trim() && <span>Results include every member of each matching group.</span>}
+              </div>
+              {!visible.length ? (
+                <p className="empty">No groups or clients match these filters.</p>
+              ) : showTime && changed ? (
+                <p className="empty">
+                  {busy ? 'Loading your report…' : 'Select Update report to apply these dates.'}
+                </p>
+              ) : (
+                <>
+                  <p className="xg-note">
+                    {totals.linked ? (
+                      <>
+                        {formatDate(report.from)} to {formatDate(report.to)} Brisbane. The CSV lists
+                        each membership and counts shared time once.
+                      </>
+                    ) : (
+                      'The directory and CSV include every member of the selected groups. Time appears once clients are linked to Timekeeper.'
+                    )}
+                  </p>
+                  {showTime ? (
+                    <GroupHours groups={visible} search={search} />
+                  ) : (
+                    <GroupDirectory
+                      groups={visible}
+                      search={search}
+                      viewTime={(id) => {
+                        setGroupId(id);
+                        setSearch('');
+                        setShowTime(true);
+                        tools.current?.scrollIntoView({ block: 'center' });
+                      }}
+                    />
+                  )}
+                </>
+              )}
+            </>
+          )}
+        </>
+      )}
+    </section>
+  );
+}

@@ -5,16 +5,21 @@ import { catalogueSource } from './source';
 /** Filter before display limits; preserved historical rows do not become new-work options. */
 export async function getXpmCatalogueSelection(
   db: D1Database,
-  input: { search?: string; clientId?: string } = {},
+  input: { search?: string; clientId?: string; allowedClientIds?: string[] } = {},
 ) {
   const state = await catalogueSource(db);
-  if (state.source === 'legacy') return null;
+  if (state.source === 'legacy') {
+    if (input.allowedClientIds)
+      throw new XpmProblem('GROUP_CHANGED', 'Refresh the active client catalogue.', 409);
+    return null;
+  }
   if (!state.tenant_id || !state.active_run_id)
     throw new XpmProblem('CATALOGUE_STATE', 'The active catalogue generation is unavailable.', 503);
   const search = input.search ?? '';
   if (typeof search !== 'string' || search.length > 240)
     throw new XpmProblem('CATALOGUE_INPUT', 'Search is too long.', 400);
   const clientId = input.clientId ? requireUuid(input.clientId) : null;
+  const allowed = input.allowedClientIds ? JSON.stringify(input.allowedClientIds) : null;
   const [clients, jobs] = await Promise.all([
     db
       .prepare(
@@ -22,10 +27,11 @@ export async function getXpmCatalogueSelection(
       c.manager_name AS managerName,c.partner_name AS partnerName,c.active,c.synced_at AS syncedAt
       FROM clients c JOIN xpm_catalogue_client_links l ON l.client_id=c.id
       WHERE l.tenant_id=? AND l.last_seen_run_id=? AND c.active=1
+      AND (?3 IS NULL OR c.id IN (SELECT value FROM json_each(?3)))
       AND (instr(lower(c.name),lower(?))>0 OR instr(lower(COALESCE(c.client_code,'')),lower(?))>0 OR instr(lower(COALESCE(c.export_code,'')),lower(?))>0)
       ORDER BY c.name COLLATE NOCASE,c.id LIMIT 2000`,
       )
-      .bind(state.tenant_id, state.active_run_id, search, search, search)
+      .bind(state.tenant_id, state.active_run_id, allowed, search, search, search)
       .all<Omit<Client, 'active' | 'syncedAt'> & { active: number; syncedAt: number }>(),
     db
       .prepare(
@@ -33,9 +39,10 @@ export async function getXpmCatalogueSelection(
       FROM jobs j JOIN xpm_catalogue_job_links l ON l.job_id=j.id
       JOIN xpm_catalogue_client_links c ON c.tenant_id=l.tenant_id AND c.client_uuid=l.client_uuid AND c.client_id=j.client_id
       WHERE l.tenant_id=? AND l.last_seen_run_id=? AND c.last_seen_run_id=? AND j.active=1
+      AND (?4 IS NULL OR j.client_id IN (SELECT value FROM json_each(?4)))
       AND (? IS NULL OR j.client_id=?) ORDER BY j.name COLLATE NOCASE,j.id LIMIT 5000`,
       )
-      .bind(state.tenant_id, state.active_run_id, state.active_run_id, clientId, clientId)
+      .bind(state.tenant_id, state.active_run_id, state.active_run_id, allowed, clientId, clientId)
       .all<
         Omit<Job, 'active' | 'defaultBillable' | 'syncedAt'> & {
           active: number;
