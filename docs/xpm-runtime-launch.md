@@ -12,6 +12,7 @@ Apply the additive D1 migrations in numerical order before enabling the runtime 
 - `0015_xpm_time_delivery.sql`: explicit staff/task mappings, paused time control, immutable approvals, single-attempt deliveries, receipts and audit history.
 - `0016_xpm_runtime_authorisation.sql`: separate runtime OAuth state and encrypted connection storage.
 - `0017_xpm_client_groups.sql` adds the [client group directory](xpm-client-groups.md), scoped to the selected practice and connection revision.
+- `0018_xpm_group_pilots.sql` isolates test entries for the [private group pilot](xpm-client-groups.md#private-test-pilot). The production hostname cannot use this mode.
 
 The existing database binding and deployment name in the repository describe the existing app. An isolated validation deployment needs its own explicitly reviewed Worker name, D1 binding, Access audience, callback and delivery settings. Do not reuse the original proof deployment's inline commands for this app.
 

@@ -27,6 +27,26 @@ const groups: ClientGroup[] = [
 const range = { from: '2026-12-01', to: '2026-12-17' };
 
 describe('XPM group directory', () => {
+  it('names pilot hours explicitly and shows the seconds from a short pilot timer', () => {
+    const sample = [
+      {
+        ...groups[0],
+        clients: [
+          {
+            ...shared,
+            time: { ...shared.time, entryCount: 1, billableMs: 7000, nonBillableMs: 0 },
+          },
+        ],
+      },
+    ];
+    const pilot = renderToStaticMarkup(createElement(GroupHours, { groups: sample, pilot: true }));
+    expect(pilot).toContain('0h 00m 07s');
+    expect(pilot).toContain('1 pilot client');
+    expect(pilot).not.toContain('linked');
+    expect(groupCsv(sample, range, true)).toContain('Pilot only');
+    expect(groupCsv(sample, range, true)).toContain('0.0019444');
+    expect(groupCsv(sample, range)).not.toContain('Pilot');
+  });
   it('offers sync only to administrators, even before the first sync', () => {
     const render = (isAdmin: boolean) =>
       renderToStaticMarkup(createElement(XpmGroups, { csrf: 'csrf', isAdmin }));
@@ -190,7 +210,7 @@ describe('completed time in current client groups', () => {
   });
 
   it('exports every membership, empty groups and safe spreadsheet cells without duplicate hours', () => {
-    const lines = groupCsv(groups, range).trimEnd().split('\r\n');
+    const lines = groupCsv(groups, range).trimEnd().split('\n');
     expect(lines).toHaveLength(5);
     expect(lines[1]).toContain('"3","1.2500","1.0000","0.2500"');
     expect(lines[2]).toContain('"Unlinked",""');

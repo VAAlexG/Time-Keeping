@@ -14,15 +14,21 @@ function reportDate(value: string) {
   }
 }
 
+/** Inclusive Brisbane dates become a half-open interval in UTC milliseconds. */
+export function reportRange(input: { from: string; to: string }) {
+  const start = reportDate(input.from);
+  const end = reportDate(input.to).plus({ days: 1 });
+  if (end <= start || end > start.plus({ days: 366 }))
+    throw new XpmProblem('GROUP_DATE_RANGE', 'Choose a report period of 1 to 366 days.', 400);
+  return { startMs: start.toMillis(), endMs: end.toMillis() };
+}
+
 /** One row per established client link, even if a member belongs to several groups. */
 export async function groupReport(
   db: D1Database,
   input: { tenantId: string; clientUuids: string[]; from: string; to: string },
 ): Promise<Map<string, GroupTime>> {
-  const start = reportDate(input.from);
-  const end = reportDate(input.to).plus({ days: 1 });
-  if (end <= start || end > start.plus({ days: 366 }))
-    throw new XpmProblem('GROUP_DATE_RANGE', 'Choose a report period of 1 to 366 days.', 400);
+  const { startMs, endMs } = reportRange(input);
   if (!input.clientUuids.length) return new Map();
 
   // Keep inactive links for historical reporting. Filtering in the LEFT JOIN
@@ -43,12 +49,7 @@ export async function groupReport(
               COALESCE(SUM(duration) FILTER (WHERE billable = 0), 0) AS nonBillableMs
        FROM clipped GROUP BY uuid, localId`,
     )
-    .bind(
-      start.toMillis(),
-      end.toMillis(),
-      input.tenantId,
-      JSON.stringify([...new Set(input.clientUuids)]),
-    )
+    .bind(startMs, endMs, input.tenantId, JSON.stringify([...new Set(input.clientUuids)]))
     .all<GroupTime & { uuid: string }>();
 
   return new Map(results.map(({ uuid, ...time }) => [uuid, time]));

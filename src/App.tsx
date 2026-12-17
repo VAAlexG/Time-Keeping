@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import XpmPilot from './XpmPilot';
 import XpmGroups from './XpmGroups';
 import type { GroupOption } from '../server/xpm-groups/types';
 import XpmReadSetup from './XpmReadSetup';
@@ -52,6 +53,7 @@ type View =
   | 'schedule'
   | 'reports'
   | 'groups'
+  | 'pilot'
   | 'billing'
   | 'xpm'
   | 'projects'
@@ -4311,6 +4313,11 @@ export default function App() {
           new URLSearchParams(window.location.search).get('setup') === 'xpm-groups'
         )
           setView('groups');
+        else if (
+          result.user.canUsePilot &&
+          new URLSearchParams(window.location.search).get('setup') === 'xpm-pilot'
+        )
+          setView('pilot');
       })
       .catch((caught) =>
         setError(
@@ -4319,15 +4326,16 @@ export default function App() {
       )
       .finally(() => setSessionLoading(false));
   }, []);
+  const inPilot = view === 'pilot' && user?.canUsePilot === true;
   useEffect(() => {
-    if (user?.role === 'admin' && deploymentMode !== 'xpm-read-test')
+    if (!inPilot && user?.role === 'admin' && deploymentMode !== 'xpm-read-test')
       api<{ users: SignedInUser[] }>('/api/users')
         .then((result) => setUsers(result.users))
         .catch(() => undefined);
-  }, [user, deploymentMode]);
+  }, [user, deploymentMode, inPilot]);
   useEffect(() => {
-    if (csrf && deploymentMode !== 'xpm-read-test') void refresh();
-  }, [csrf, deploymentMode, refresh]);
+    if (!inPilot && csrf && deploymentMode !== 'xpm-read-test') void refresh();
+  }, [csrf, deploymentMode, refresh, inPilot]);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
@@ -4430,6 +4438,7 @@ export default function App() {
     if (user.canManageSchedule) views.push('schedule');
     if (user.canViewReports) views.push('reports');
     if (user.canViewGroups) views.push('groups');
+    if (user.canUsePilot) views.push('pilot');
     if (user.canReviewBilling || user.role === 'admin') views.push('billing');
   }
   if (user.role === 'admin') {
@@ -4443,6 +4452,7 @@ export default function App() {
     schedule: 'Schedule',
     reports: 'Reports',
     groups: 'Client groups',
+    pilot: 'Pilot mode',
     billing:
       dashboard?.catalog.source === 'xpm' ? 'Previous Projects deliveries' : 'Billing review',
     xpm: 'Practice Manager',
@@ -4464,7 +4474,18 @@ export default function App() {
             <button
               key={item}
               className={view === item ? 'selected' : ''}
-              onClick={() => setView(item)}
+              disabled={item === 'pilot' && dialogOpen}
+              onClick={() => {
+                if (item === 'pilot' || view === 'pilot') {
+                  const url = new URL(window.location.href);
+                  if (item === 'pilot') url.searchParams.set('setup', 'xpm-pilot');
+                  else if (item === 'groups') url.searchParams.set('setup', 'xpm-groups');
+                  else if (item === 'xpm') url.searchParams.set('setup', 'xpm-runtime');
+                  else url.searchParams.delete('setup');
+                  window.history.replaceState(null, '', url);
+                }
+                setView(item);
+              }}
             >
               {viewLabels[item]}
             </button>
@@ -4472,7 +4493,7 @@ export default function App() {
         </nav>
         <div className="header-actions">
           <span className="signed-in-user">{user.displayName}</span>
-          {!setupOnly && (
+          {!setupOnly && view !== 'pilot' && (
             <button className="button primary compact" onClick={openNew}>
               + Add time
             </button>
@@ -4496,8 +4517,10 @@ export default function App() {
         {amendmentWindow && (view === 'dashboard' || view === 'history') && (
           <AmendmentWindowBanner window={amendmentWindow} onAddTime={openAmendmentNew} />
         )}
-        {view === 'groups' && user.canViewGroups && !setupOnly ? (
-          <XpmGroups csrf={csrf} isAdmin={user.role === 'admin'} />
+        {view === 'pilot' && user.canUsePilot && !setupOnly ? (
+          <XpmPilot csrf={csrf} />
+        ) : view === 'groups' && user.canViewGroups && !setupOnly ? (
+          <XpmGroups csrf={csrf} isAdmin={user.role === 'admin'} showPilot={user.canUsePilot} />
         ) : view === 'xpm' && user.role === 'admin' ? (
           setupOnly || new URLSearchParams(window.location.search).get('setup') === 'xpm-read' ? (
             <XpmReadSetup csrf={csrf} />
@@ -4581,7 +4604,7 @@ export default function App() {
           </details>
         )}
       </main>
-      {dialogOpen && dashboard && (
+      {!inPilot && dialogOpen && dashboard && (
         <EntryDialog
           entry={editing}
           amendmentWindow={entryAmendmentWindow}

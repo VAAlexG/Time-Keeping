@@ -158,6 +158,7 @@ export interface SignedInUser {
   role: 'employee' | 'admin';
   canViewReports: boolean;
   canViewGroups?: boolean;
+  canUsePilot?: boolean;
   canManageSchedule: boolean;
   canReviewBilling: boolean;
 }

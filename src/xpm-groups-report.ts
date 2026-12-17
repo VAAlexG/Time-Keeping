@@ -106,11 +106,10 @@ function cell(value: string | number) {
   return `"${text.replaceAll('"', '""')}"`;
 }
 
-const hours = (ms: number) => (ms / 3_600_000).toFixed(4);
-
 // Keep each visible membership, including unlinked clients and empty groups. The numeric columns
 // can be summed safely even if a linked client belongs to more than one selected group.
-export function groupCsv(groups: DirectoryGroup[], { from, to }: GroupRange) {
+export function groupCsv(groups: DirectoryGroup[], { from, to }: GroupRange, pilot = false) {
+  const hours = (ms: number) => (ms / 3_600_000).toFixed(pilot ? 7 : 4);
   const rows: (string | number)[][] = [
     [
       'Group',
@@ -118,12 +117,12 @@ export function groupCsv(groups: DirectoryGroup[], { from, to }: GroupRange) {
       'Client',
       'XPM client ID',
       'Xero active client list',
-      'Timekeeper link',
+      pilot ? 'Pilot status' : 'Timekeeper link',
       'Time counted under',
       'From (Brisbane)',
       'To (Brisbane)',
       'Completed entries',
-      'Completed hours',
+      pilot ? 'Pilot hours' : 'Completed hours',
       'Billable hours',
       'Non-billable hours',
     ],
@@ -150,9 +149,13 @@ export function groupCsv(groups: DirectoryGroup[], { from, to }: GroupRange) {
           ? group.hiddenMembers
             ? 'No active clients'
             : 'Empty group'
-          : time
-            ? 'Linked'
-            : 'Unlinked',
+          : pilot
+            ? time
+              ? 'Pilot only'
+              : 'Outside pilot'
+            : time
+              ? 'Linked'
+              : 'Unlinked',
         previous ?? (time ? group.name : ''),
         from,
         to,
@@ -167,5 +170,5 @@ export function groupCsv(groups: DirectoryGroup[], { from, to }: GroupRange) {
       ]);
     }
   }
-  return rows.map((row) => row.map(cell).join(',')).join('\r\n') + '\r\n';
+  return rows.map((row) => row.map(cell).join(',')).join('\n') + '\n';
 }

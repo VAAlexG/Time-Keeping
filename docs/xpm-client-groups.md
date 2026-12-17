@@ -16,6 +16,21 @@ A shared client appears in each group subtotal. The combined total counts its ti
 
 The time-entry group filter appears with a promoted XPM catalogue and active linked members. Staff only receive groups with selectable clients and their local IDs. Search narrows the selection before display limits. A group is a filter. Entries still refer to actual clients and jobs. Changing the filter preserves the current draft selection.
 
+## Private test pilot
+
+On the private test site, choose **Pilot mode** or open `/?setup=xpm-pilot` as an administrator.
+
+1. Choose a group or search the saved directory. Select up to ten active clients. You can select members of different groups.
+2. Choose a selected client and enter a Brisbane start date, time and duration in minutes, or start the pilot timer. Choose billable or non-billable time. Use test notes only.
+3. Open **Pilot group report** and set the group and dates. Completed pilot time appears immediately for the applied period. The report uses the latest saved memberships. A shared client counts once in the combined total. **Download pilot CSV** exports the filtered totals with a pilot label.
+4. **All entries** shows your pilot time across dates, including clients that have since left their groups. Delete an incorrect entry and enter its replacement. **Reset my pilot** clears your own test entries, running timer and selections after confirmation.
+
+Each administrator has an independent pilot with up to 250 entries. Manual durations can be 1–1,440 minutes. Entries cannot overlap. A timer keeps running across reloads until stopped or removed. A client with pilot entries must have those entries removed before deselection. If a save is interrupted, refresh to check its result before acting again.
+
+The pilot reads the saved group snapshot. Opening, recording and reporting in the pilot require no Xero requests. They cannot stage links, submit time, close a period, bill, send emails or promote pilot entries. The normal reports and timesheets remain separate. The pilot intentionally bypasses job selection. Validate real classifications and delivery separately before a production rollout.
+
+The pilot API requires the private test origin and matching runtime callback, administrator access, a connected practice, an existing directory, and enabled runtime and catalogue flags. Time delivery, Projects, consent reset and the read proof must all be off. The read-proof Worker denies the route. Writes require CSRF and current connection, directory and administrator revisions. Migration `0018_xpm_group_pilots.sql` adds one isolated pilot document per administrator and removes all pilot data when the grant is retired. A normal token refresh preserves it. Roll back to the previous private Worker to disable the pilot while retaining the additive migration.
+
 ## Operations
 
 - Apply `0017_xpm_client_groups.sql` to the intended D1 database before deploying. It adds one bounded snapshot and a trigger that retires the directory on grant change, disconnect or required reconnect. Token refresh keeps the snapshot. Roll back by returning to the previous Worker version and retaining the additive migration.

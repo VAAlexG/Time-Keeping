@@ -83,6 +83,7 @@ import { xpmTimeRoutes } from './xpm-time-routes';
 import { getXpmCatalogueSelection } from '../server/xpm-catalogue/selection';
 import { catalogueSource, requireLegacyCatalogueSource } from '../server/xpm-catalogue/source';
 import { prepareCatalogueClassification } from '../server/xpm/classification';
+import { pilotEnabled, runPilot } from '../server/xpm-groups/pilot';
 import { groupOptions, groupsEnabled, readGroups, syncGroups } from '../server/xpm-groups/runtime';
 import { XpmProblem } from '../server/xpm/types';
 import {
@@ -555,6 +556,17 @@ export function createApp(
   app.route('/api/xpm-catalogue', xpmCatalogueRoutes());
   app.route('/api/xpm-time', xpmTimeRoutes());
 
+  app.on(['GET', 'POST'], '/api/xpm-groups/pilot', async (context) => {
+    const data = await runPilot(
+      context.env,
+      context.get('actor'),
+      context.req.url,
+      { from: context.req.query('from') ?? '', to: context.req.query('to') ?? '' },
+      context.req.method === 'POST' ? { body: await parseJson(context) } : undefined,
+    );
+    return context.json(data);
+  });
+
   app.get('/api/xpm-groups', async (context) => {
     const denied = requireReportAccess(context);
     if (denied) return denied;
@@ -606,6 +618,10 @@ export function createApp(
         email: actor.email,
         displayName: actor.displayName,
         role: actor.role,
+        canUsePilot:
+          !options.xpmReadOnly &&
+          actor.role === 'admin' &&
+          pilotEnabled(context.env, context.req.url),
         canViewGroups:
           !options.xpmReadOnly && groupsEnabled(context.env) && canViewReports(actor, context.env),
         canViewReports: !options.xpmReadOnly && canViewReports(actor, context.env),

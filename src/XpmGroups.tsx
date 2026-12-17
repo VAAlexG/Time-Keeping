@@ -16,7 +16,7 @@ import {
 } from './xpm-groups-report';
 import './xpm-groups.css';
 
-type Props = { csrf: string; isAdmin: boolean; onSynced?: () => void };
+type Props = { csrf: string; isAdmin: boolean; onSynced?: () => void; showPilot?: boolean };
 type Time = Omit<GroupTime, 'localId'> | null;
 
 function downloadCsv(groups: DirectoryGroup[], range: GroupRange) {
@@ -192,26 +192,41 @@ function outsideSummary(group: DirectoryGroup) {
   return outside ? ` · ${outside} outside the active list` : '';
 }
 
-function TimeValues({ time }: { time: Time }) {
+function TimeValues({ time, pilot }: { time: Time; pilot: boolean }) {
+  const duration = (ms: number) => {
+    if (!pilot || ms % 60_000 === 0) return formatDuration(ms);
+    if (ms < 1000) return '<1s';
+    const wholeSeconds = Math.floor(ms / 1000);
+    const minutes = Math.floor(wholeSeconds / 60);
+    return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, '0')}m ${String(wholeSeconds % 60).padStart(2, '0')}s`;
+  };
   return (
     <>
       <span>
         <small>Completed</small>
-        {time ? formatDuration(time.billableMs + time.nonBillableMs) : '—'}
+        {time ? duration(time.billableMs + time.nonBillableMs) : '—'}
       </span>
       <span>
         <small>Billable</small>
-        {time ? formatDuration(time.billableMs) : '—'}
+        {time ? duration(time.billableMs) : '—'}
       </span>
       <span>
         <small>Non-billable</small>
-        {time ? formatDuration(time.nonBillableMs) : '—'}
+        {time ? duration(time.nonBillableMs) : '—'}
       </span>
     </>
   );
 }
 
-export function GroupHours({ groups, search = '' }: { groups: DirectoryGroup[]; search?: string }) {
+export function GroupHours({
+  groups,
+  search = '',
+  pilot = false,
+}: {
+  groups: DirectoryGroup[];
+  search?: string;
+  pilot?: boolean;
+}) {
   const totals = groupTotals(groups);
   return (
     <div className="xg-hours">
@@ -219,19 +234,27 @@ export function GroupHours({ groups, search = '' }: { groups: DirectoryGroup[]; 
         <div>
           <strong>{groups.length === 1 ? groups[0].name : `${groups.length} groups`}</strong>
           <small>
-            {totals.linked} of {totals.members} clients linked
+            {pilot
+              ? `${totals.linked} pilot client${totals.linked === 1 ? '' : 's'}`
+              : `${totals.linked} of ${totals.members} clients linked`}
             {totals.time &&
               ` · ${totals.time.entryCount} completed ${totals.time.entryCount === 1 ? 'entry' : 'entries'}`}
           </small>
         </div>
-        <TimeValues time={totals.time} />
+        <TimeValues time={totals.time} pilot={pilot} />
       </div>
       <p className="xg-note">
-        {!totals.time && 'No clients in this selection are linked to Timekeeper. '}
-        The report uses the selected clients from the latest group sync. It includes completed
-        Timekeeper entries for linked clients and excludes draft amendments.
-        {totals.linked < totals.members &&
-          ' A dash means time is unavailable for an unlinked client.'}
+        {pilot ? (
+          'Only completed pilot entries count. Group membership comes from the saved Xero directory.'
+        ) : (
+          <>
+            {!totals.time && 'No clients in this selection are linked to Timekeeper. '}
+            The report uses the selected clients from the latest group sync. It includes completed
+            Timekeeper entries for linked clients and excludes draft amendments.
+            {totals.linked < totals.members &&
+              ' A dash means time is unavailable for an unlinked client.'}
+          </>
+        )}
         {totals.memberships > totals.members &&
           ' Shared clients appear in each group and count once in the combined total.'}
       </p>
@@ -249,10 +272,13 @@ export function GroupHours({ groups, search = '' }: { groups: DirectoryGroup[]; 
               <div>
                 <strong>{displayName(group.name, search)}</strong>
                 <small>
-                  {linked} of {group.clients.length} linked{outsideSummary(group)}
+                  {pilot
+                    ? `${linked} pilot client${linked === 1 ? '' : 's'}`
+                    : `${linked} of ${group.clients.length} linked`}
+                  {outsideSummary(group)}
                 </small>
               </div>
-              <TimeValues time={time} />
+              <TimeValues time={time} pilot={pilot} />
             </summary>
             {group.clients.length === 0 && (
               <p className="xg-note">
@@ -271,10 +297,12 @@ export function GroupHours({ groups, search = '' }: { groups: DirectoryGroup[]; 
                   <small>
                     {client.time
                       ? `${client.time.entryCount} ${client.time.entryCount === 1 ? 'entry' : 'entries'}`
-                      : 'Unlinked'}
+                      : pilot
+                        ? 'Outside pilot'
+                        : 'Unlinked'}
                   </small>
                 </div>
-                <TimeValues time={client.time} />
+                <TimeValues time={client.time} pilot={pilot} />
               </div>
             ))}
           </details>
@@ -388,6 +416,11 @@ export default function XpmGroups(props: Props) {
           </p>
         </div>
         <div className="xg-actions">
+          {props.showPilot && hasSnapshot && (
+            <a className="button secondary" href="/?setup=xpm-pilot">
+              Open pilot mode
+            </a>
+          )}
           <button
             className="button secondary"
             type="button"
