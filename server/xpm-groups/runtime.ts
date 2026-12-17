@@ -1,9 +1,10 @@
+import { fetchActiveClientIds } from '../xpm-catalogue/catalogue';
 import { accessToken, parsePracticeChoices } from '../xpm/oauth';
 import { requireAdmin, type XpmActor, type XpmEnv, XpmProblem } from '../xpm/types';
 import { boundedJson, CONNECTIONS_URL, requireSuccess, retrySeconds, send } from '../xpm-read/http';
-import { fetchXpmGroups, type XpmGroup } from './collector';
+import { fetchXpmGroups } from './collector';
 import { groupReport } from './report';
-import type { GroupOption, GroupReport } from './types';
+import type { GroupMember, GroupOption, GroupReport } from './types';
 
 const LEASE_MS = 5 * 60_000;
 const CURRENT = `x.id=1 AND x.connected=1 AND x.reconnect_required=0`;
@@ -40,7 +41,9 @@ export async function readGroups(
         groups_json: string | null;
       }>()
     : null;
-  const groups: XpmGroup[] = JSON.parse(state?.groups_json ?? '[]');
+  const groups: { uuid: string; name: string; clients: Omit<GroupMember, 'time'>[] }[] = JSON.parse(
+    state?.groups_json ?? '[]',
+  );
   const times = await groupReport(env.DB, {
     ...range,
     tenantId: state?.tenant_id ?? '',
@@ -86,7 +89,7 @@ export async function groupOptions(env: XpmEnv) {
        JOIN xpm_catalogue_client_links l ON l.tenant_id=x.tenant_id
           AND l.last_seen_run_id=a.active_run_id AND l.client_uuid=(m.value->>'uuid')
        JOIN clients c ON c.id=l.client_id AND c.active=1
-       WHERE ${CURRENT} ORDER BY name COLLATE NOCASE,uuid,c.id`,
+       WHERE ${CURRENT} AND json_type(m.value,'$.active')='true' ORDER BY name COLLATE NOCASE,uuid,c.id`,
     ).all<{ generation: number; uuid: string; name: string; clientId: string }>();
     for (const row of results) {
       generation = row.generation;
@@ -196,7 +199,20 @@ export async function syncGroups(
       { accessToken: auth.token, tenantId: auth.tenantId },
       { fetcher, clock, beforeRequest, afterResponse },
     );
-    const json = JSON.stringify(groups);
+    // Group details can include members absent from Partner Hub's active client list.
+    // Read that list independently, discard its fields and keep all group memberships.
+    const activeIds = groups.some((group) => group.clients.length)
+      ? await fetchActiveClientIds(
+          { ...auth, scopeProfile: 'runtime' },
+          { fetcher, clock, beforeRequest, afterResponse },
+        )
+      : new Set<string>();
+    const json = JSON.stringify(
+      groups.map((group) => ({
+        ...group,
+        clients: group.clients.map((client) => ({ ...client, active: activeIds.has(client.uuid) })),
+      })),
+    );
     if (new TextEncoder().encode(json).byteLength > 1572864)
       throw new XpmProblem(
         'GROUP_LIMIT',

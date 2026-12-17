@@ -241,25 +241,17 @@ interface Options {
   afterResponse?: (response: Response) => Promise<void>;
 }
 
-/**
- * Internal, read-only transport and validation; it is not an authorisation or database boundary.
- * The future caller must enforce admin/gate, connection rechecks, persisted throttle and staging
- * generation fences. A failure exposes neither a partial snapshot nor provider response bodies.
- */
-export async function fetchXpmCatalogue(
-  input: CatalogueAuth,
-  options: Options = {},
-): Promise<CatalogueSnapshot> {
+// The catalogue continues with job reads using the same request and byte budgets.
+async function fetchClientPages(input: CatalogueAuth, options: Options) {
   const auth = authFrom(input);
   const limits = limitsFrom(options.limits);
   const fetcher = options.fetcher ?? fetch;
   const clock = options.clock ?? Date.now;
   const startedAt = clock();
-  let requests = 0;
-  let responseBytes = 0;
+  const usage = { requests: 0, responseBytes: 0 };
   async function get(url: string, allowNotFound = false): Promise<unknown> {
     await options.beforeRequest?.();
-    requests++;
+    usage.requests++;
     const response = await send(fetcher, url, {
       method: 'GET',
       headers: {
@@ -284,8 +276,8 @@ export async function fetchXpmCatalogue(
     const counted = response.body?.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
-          responseBytes += chunk.byteLength;
-          if (responseBytes > limits.maxTotalResponseBytes) limit();
+          usage.responseBytes += chunk.byteLength;
+          if (usage.responseBytes > limits.maxTotalResponseBytes) limit();
           controller.enqueue(chunk);
         },
       }),
@@ -338,6 +330,38 @@ export async function fetchXpmCatalogue(
     if (token !== null) continuations.add(token);
   } while (token !== null);
 
+  return { auth, limits, clock, startedAt, usage, get, clients, clientIds, clientPages };
+}
+
+/** Group membership is compared only with the complete active list, without job or parent reads. */
+export async function fetchActiveClientIds(
+  input: CatalogueAuth,
+  options: Options = {},
+): Promise<Set<string>> {
+  if (input?.scopeProfile !== 'runtime')
+    throw new XpmReadProblem('CATALOGUE_AUTH', 'The XPM runtime grant is required.');
+  const { clientIds } = await fetchClientPages(input, {
+    ...options,
+    async afterResponse(response) {
+      await options.afterResponse?.(response);
+      if (response.ok && (response.status !== 200 || response.headers.has('Content-Range')))
+        invalid('XPM returned an incomplete active client page.');
+    },
+  });
+  return clientIds;
+}
+
+/**
+ * Internal, read-only transport and validation; it is not an authorisation or database boundary.
+ * The future caller must enforce admin/gate, connection rechecks, persisted throttle and staging
+ * generation fences. A failure exposes neither a partial snapshot nor provider response bodies.
+ */
+export async function fetchXpmCatalogue(
+  input: CatalogueAuth,
+  options: Options = {},
+): Promise<CatalogueSnapshot> {
+  const { auth, limits, clock, startedAt, usage, get, clients, clientIds, clientPages } =
+    await fetchClientPages(input, options);
   const jobsUrl = new URL(JOB_URL);
   jobsUrl.searchParams.set('detailed', 'true');
   jobsUrl.searchParams.set('fields', CURRENT_JOB_FIELDS);
@@ -371,7 +395,7 @@ export async function fetchXpmCatalogue(
   if (
     missingIds.length > MAX_PARENT_LOOKUPS ||
     (missingIds.length > 0 &&
-      (requests + missingIds.length > limits.maxClientPages + 1 ||
+      (usage.requests + missingIds.length > limits.maxClientPages + 1 ||
         clients.length + missingIds.length > limits.maxClients))
   )
     coverageProblem(missingJobs, 'Individual verification would exceed the bounded read limits.');
@@ -412,8 +436,8 @@ export async function fetchXpmCatalogue(
     completedAt: clock(),
     clientPages,
     supplementalClientReads: missingIds.length,
-    requests,
-    responseBytes,
+    requests: usage.requests,
+    responseBytes: usage.responseBytes,
     clients: Object.freeze(clients),
     currentJobs: Object.freeze(currentJobs),
   });

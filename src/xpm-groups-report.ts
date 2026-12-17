@@ -33,13 +33,34 @@ export function autoSyncDue(report: GroupReport, isAdmin: boolean, now = Date.no
   );
 }
 
+export type DirectoryGroup = ClientGroup & { hiddenMembers?: number };
+
+// Filter before searching or totalling so the directory, report and CSV share one scope.
+// Older snapshots have no activity flag. Keep those members visible until the next sync.
+export function membershipScope(source: ClientGroup[], includeOutside = false) {
+  const outside = new Set<string>();
+  let outsideMemberships = 0;
+  let unchecked = false;
+  const groups: DirectoryGroup[] = source.map((group) => {
+    const clients = group.clients.filter((client) => {
+      if (client.active === undefined) unchecked = true;
+      if (client.active !== false) return true;
+      outside.add(client.uuid);
+      outsideMemberships++;
+      return includeOutside;
+    });
+    return { ...group, clients, hiddenMembers: group.clients.length - clients.length };
+  });
+  return { groups, unchecked, outsideClients: outside.size, outsideMemberships };
+}
+
 const normalize = (text: string) => text.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
 
 export function matchesName(name: string, search: string) {
   return !!search.trim() && normalize(name).includes(normalize(search));
 }
 
-export function matchingGroups(groups: ClientGroup[], groupId: string, search: string) {
+export function matchingGroups(groups: DirectoryGroup[], groupId: string, search: string) {
   return groups.filter(
     (group) =>
       (!groupId || group.uuid === groupId) &&
@@ -87,15 +108,16 @@ function cell(value: string | number) {
 
 const hours = (ms: number) => (ms / 3_600_000).toFixed(4);
 
-// Keep every Xero membership, including unlinked clients and empty groups. The numeric columns
+// Keep each visible membership, including unlinked clients and empty groups. The numeric columns
 // can be summed safely even if a linked client belongs to more than one selected group.
-export function groupCsv(groups: ClientGroup[], { from, to }: GroupRange) {
+export function groupCsv(groups: DirectoryGroup[], { from, to }: GroupRange) {
   const rows: (string | number)[][] = [
     [
       'Group',
       'Group ID',
       'Client',
       'XPM client ID',
+      'Xero active client list',
       'Timekeeper link',
       'Time counted under',
       'From (Brisbane)',
@@ -117,7 +139,20 @@ export function groupCsv(groups: ClientGroup[], { from, to }: GroupRange) {
         group.uuid,
         client?.name ?? '',
         client?.uuid ?? '',
-        !client ? 'Empty group' : time ? 'Linked' : 'Unlinked',
+        !client
+          ? ''
+          : client.active === undefined
+            ? 'Not checked'
+            : client.active
+              ? 'Active'
+              : 'Outside active list',
+        !client
+          ? group.hiddenMembers
+            ? 'No active clients'
+            : 'Empty group'
+          : time
+            ? 'Linked'
+            : 'Unlinked',
         previous ?? (time ? group.name : ''),
         from,
         to,

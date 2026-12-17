@@ -2,12 +2,13 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { ClientGroup, GroupReport } from '../server/xpm-groups/types';
-import XpmGroups, { GroupDirectory, GroupHours } from '../src/XpmGroups';
+import XpmGroups, { GroupDirectory, GroupHours, MembershipFilter } from '../src/XpmGroups';
 import {
   autoSyncDue,
   groupCsv,
   groupTotals,
   matchingGroups,
+  membershipScope,
   monthToDate,
   rangeError,
 } from '../src/xpm-groups-report';
@@ -63,6 +64,89 @@ describe('XPM group directory', () => {
     expect(html).toContain(`<mark>${unlinked.name}</mark>`);
     expect(html).toContain('Unlinked');
     expect(html).toContain('No members in this group.');
+  });
+});
+
+describe('active clients across the directory, reports and CSV', () => {
+  const extra = { ...shared, active: false };
+  const source = [
+    { ...groups[0], clients: [extra, { ...unlinked, active: true }] },
+    { ...groups[1], clients: [extra] },
+    groups[2],
+  ];
+
+  it('shows active clients by default and preserves both filtered-empty and genuinely empty groups', () => {
+    const scope = membershipScope(source);
+    expect(scope).toMatchObject({ unchecked: false, outsideClients: 1, outsideMemberships: 2 });
+    expect(scope.groups.map((g) => g.clients.length)).toEqual([1, 0, 0]);
+    expect(matchingGroups(scope.groups, '', shared.name)).toHaveLength(0);
+    expect(groupTotals(scope.groups)).toEqual({
+      memberships: 1,
+      members: 1,
+      linked: 0,
+      time: null,
+    });
+    const rendered = renderToStaticMarkup(
+      createElement(MembershipFilter, {
+        scope,
+        includeOutside: false,
+        isAdmin: true,
+        onChange: () => undefined,
+      }),
+    );
+    expect(rendered).toContain('Active clients only');
+    expect(rendered).toContain('1 client outside Xero’s active list');
+    expect(rendered).toContain('2 memberships hidden');
+    const directory = renderToStaticMarkup(
+      createElement(GroupDirectory, { groups: scope.groups, viewTime: () => undefined }),
+    );
+    expect(directory).toContain('No active clients in this group.');
+    expect(directory).toContain('No members in this group.');
+    expect(directory).not.toContain(shared.name);
+    const csv = groupCsv(scope.groups, range);
+    expect(csv).not.toContain(shared.name);
+    expect(csv).toContain('"Active","Unlinked"');
+    expect(csv).toContain('"No active clients"');
+    expect(csv).toContain('"Empty group"');
+  });
+
+  it('can include additional clients and labels them in all views without duplicating their hours', () => {
+    const included = membershipScope(source, true).groups;
+    expect(matchingGroups(included, '', shared.name)).toHaveLength(2);
+    expect(groupTotals(included)).toMatchObject({
+      members: 2,
+      memberships: 3,
+      linked: 1,
+      time: { entryCount: 3 },
+    });
+    const hours = renderToStaticMarkup(createElement(GroupHours, { groups: included }));
+    const directory = renderToStaticMarkup(
+      createElement(GroupDirectory, { groups: included, viewTime: () => undefined }),
+    );
+    for (const html of [hours, directory]) {
+      expect(html).toContain('Outside Xero’s active list');
+      expect(html).toContain(shared.name);
+    }
+    const csv = groupCsv(included, range);
+    expect(csv.match(/"Outside active list"/g)).toHaveLength(2);
+    expect(csv.match(/"1.2500"/g)).toHaveLength(1);
+  });
+
+  it('retains members from older snapshots until activity can be verified', () => {
+    const scope = membershipScope(groups);
+    expect(scope.unchecked).toBe(true);
+    expect(groupTotals(scope.groups)).toEqual(groupTotals(groups));
+    const rendered = renderToStaticMarkup(
+      createElement(MembershipFilter, {
+        scope,
+        includeOutside: false,
+        isAdmin: true,
+        onChange: () => undefined,
+      }),
+    );
+    expect(rendered).toContain('Sync to check active membership.');
+    expect(rendered).not.toContain('Active clients only');
+    expect(groupCsv(scope.groups, range)).toContain('"Not checked"');
   });
 });
 

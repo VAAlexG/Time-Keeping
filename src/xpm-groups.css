@@ -36,12 +36,38 @@
   margin: 0;
   font-size: 1rem;
 }
+.xg-scope {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 18px;
+}
+.xg-scope label {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  padding-block: 6px;
+}
+.xg-scope input {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  margin: 0;
+  accent-color: var(--deep-gold);
+}
+.xpm-groups .xg-outside {
+  display: block;
+  color: var(--deep-gold);
+  font-weight: 600;
+}
 .xg-counts {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 20px 0;
   padding: 20px 0;
-  margin: 20px 0;
+  margin: 12px 0 20px;
   background: var(--xg-soft);
   border-top: 2px solid var(--gold);
 }

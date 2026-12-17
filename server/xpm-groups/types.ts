@@ -13,6 +13,8 @@ export interface ClientGroup {
   clients: GroupMember[];
 }
 export interface GroupMember {
+  /** Missing only for snapshots collected before the active list check. */
+  active?: boolean;
   uuid: string;
   name: string;
   time: GroupTime | null;

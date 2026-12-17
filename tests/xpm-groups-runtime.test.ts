@@ -2,6 +2,7 @@ import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encrypt } from '../server/xero/crypto';
 import { XPM_SCOPES } from '../server/xpm/types';
+import { CLIENT_FIELDS } from '../server/xpm-catalogue/catalogue';
 import type { GroupReport } from '../server/xpm-groups/types';
 import type { Env } from '../worker/env';
 import { createApp } from '../worker/index';
@@ -84,7 +85,25 @@ async function report(email = admin) {
 const saved = () => sql('SELECT * FROM xpm_client_groups WHERE id=1').first();
 const detail = () =>
   Response.json({ status: 'OK', group: { ...group, clients: [member, unlinked] } });
-function provider(readDetail: () => Response | Promise<Response> = detail) {
+const activePath = '/practicemanager/3.1/client.api/paged-list';
+function activePage(clients: { uuid: string; name: string }[], hasNext = false) {
+  const first = `https://api.xero.com${activePath}?pageSize=200`;
+  return Response.json({
+    status: 'OK',
+    clients: clients.map((client) => ({
+      ...client,
+      clientCode: '',
+      exportCode: '',
+      isArchived: 'No',
+      isDeleted: 'No',
+    })),
+    pagination: { links: { first, ...(hasNext ? { next: `${first}&pageToken=more` } : {}) } },
+  });
+}
+function provider(
+  readDetail: () => Response | Promise<Response> = detail,
+  readActive: (token: string | null) => Response = () => activePage([member]),
+) {
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     expect(url.origin).toBe('https://api.xero.com');
@@ -102,6 +121,11 @@ function provider(readDetail: () => Response | Promise<Response> = detail) {
     if (url.pathname.endsWith('/clientgroup.api/list'))
       return Response.json({ status: 'OK', groups: [group] });
     if (url.pathname.endsWith(`/clientgroup.api/get/${group.uuid}`)) return readDetail();
+    if (url.pathname === activePath) {
+      expect(url.searchParams.get('pageSize')).toBe('200');
+      expect(url.searchParams.get('fields')).toBe(CLIENT_FIELDS);
+      return readActive(url.searchParams.get('pageToken'));
+    }
     throw new Error('Unexpected Xero request');
   });
   vi.stubGlobal('fetch', fetcher);
@@ -249,8 +273,8 @@ describe('mounted client group routes', () => {
         {
           ...group,
           clients: [
-            { ...member, time: null },
-            { ...unlinked, time: null },
+            { ...member, active: true, time: null },
+            { ...unlinked, active: false, time: null },
           ],
         },
       ],
@@ -259,6 +283,36 @@ describe('mounted client group routes', () => {
       groups: [],
     });
     expect(await saved()).toMatchObject({ revision: 1, lease_id: null, lease_until: 0 });
+    expect(fetcher.mock.calls.map(([input]) => new URL(String(input)).pathname)).toEqual([
+      '/connections',
+      '/practicemanager/3.1/clientgroup.api/list',
+      `/practicemanager/3.1/clientgroup.api/get/${group.uuid}`,
+      activePath,
+    ]);
+  });
+
+  it('uses all active client pages and UUIDs even for unlinked group members with identical names', async () => {
+    const others = Array.from({ length: 200 }, () => ({
+      uuid: crypto.randomUUID(),
+      name: member.name,
+    }));
+    const fetcher = provider(detail, (token) =>
+      token === 'more' ? activePage([unlinked]) : activePage(others, true),
+    );
+    expect((await sync()).status).toBe(200);
+    expect((await report()).groups[0].clients).toEqual([
+      { ...member, active: false, time: null },
+      { ...unlinked, active: true, time: null },
+    ]);
+    expect(fetcher).toHaveBeenCalledTimes(5);
+  });
+
+  it('skips active-client lookup when there are no group members', async () => {
+    const fetcher = provider(() =>
+      Response.json({ status: 'OK', group: { ...group, clients: [] } }),
+    );
+    expect((await sync()).status).toBe(200);
+    expect((await report()).groups).toEqual([{ ...group, clients: [] }]);
     expect(fetcher).toHaveBeenCalledTimes(3);
   });
 
@@ -289,10 +343,29 @@ describe('mounted client group routes', () => {
       groups: [{ ...group, clientIds: [localId] }],
     });
     expect((await report()).groups[0].clients).toEqual([
-      { ...member, time: { localId, entryCount: 0, billableMs: 0, nonBillableMs: 0 } },
-      { ...unlinked, time: null },
+      {
+        ...member,
+        active: true,
+        time: { localId, entryCount: 0, billableMs: 0, nonBillableMs: 0 },
+      },
+      { ...unlinked, active: false, time: null },
     ]);
-    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+
+    // The refreshed active list can change independently of the last promoted catalogue.
+    provider(detail, () => activePage([unlinked]));
+    expect((await sync(1)).status).toBe(200);
+    expect(await (await call(optionsPath, { email: employee })).json()).toMatchObject({
+      groups: [],
+    });
+    expect((await report()).groups[0].clients).toEqual([
+      {
+        ...member,
+        active: false,
+        time: { localId, entryCount: 0, billableMs: 0, nonBillableMs: 0 },
+      },
+      { ...unlinked, active: true, time: null },
+    ]);
   });
 });
 
@@ -315,7 +388,7 @@ describe('client group snapshot integrity', () => {
     const stale = await sync();
     expect(stale.status).toBe(409);
     expect(await stale.json()).toMatchObject({ code: 'GROUP_CHANGED' });
-    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher).toHaveBeenCalledTimes(4);
     expect((await report()).revision).toBe(1);
   });
 
@@ -323,15 +396,40 @@ describe('client group snapshot integrity', () => {
     provider();
     expect((await sync()).status).toBe(200);
     const original = await saved();
-    provider(() => Response.json({ status: 'ERROR', error: 'PRIVATE provider data' }));
+    const fetcher = provider(() =>
+      Response.json({ status: 'ERROR', error: 'PRIVATE provider data' }),
+    );
     const failure = await sync(1);
     expect(failure.status).toBe(502);
     expect(await failure.text()).not.toContain('PRIVATE');
+    expect(fetcher).toHaveBeenCalledTimes(3);
     expect(await saved()).toEqual(original);
     provider();
     expect((await sync(1)).status).toBe(200);
     expect((await report()).revision).toBe(2);
   });
+
+  it.each([503, 206])(
+    'preserves the previous snapshot when a later active-client page returns HTTP %i',
+    async (status) => {
+      provider();
+      expect((await sync()).status).toBe(200);
+      const original = await saved();
+      const fetcher = provider(detail, (token) =>
+        token === 'more'
+          ? new Response(status === 206 ? activePage([member]).body : 'PRIVATE provider data', {
+              status,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          : activePage([unlinked], true),
+      );
+      const failure = await sync(1);
+      expect(failure.status).toBe(502);
+      expect(await failure.text()).not.toContain('PRIVATE');
+      expect(fetcher).toHaveBeenCalledTimes(5);
+      expect(await saved()).toEqual(original);
+    },
+  );
 
   it('preserves a previous directory when a complete result is too large to store', async () => {
     provider();

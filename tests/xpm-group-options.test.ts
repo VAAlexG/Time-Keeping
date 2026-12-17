@@ -5,7 +5,7 @@ import { groupOptions } from '../server/xpm-groups/runtime';
 
 const runtime = { DB: env.DB, XPM_ENABLED: 'true', XPM_CATALOGUE_ENABLED: 'true' };
 const sql = (query: string) => env.DB.prepare(query);
-const member = (uuid: string) => ({ uuid, name: `Private Xero name ${uuid}` });
+const member = (uuid: string) => ({ uuid, name: `Private Xero name ${uuid}`, active: true });
 const directory = [
   { uuid: 'g1', name: 'Zulu', clients: [member('x1'), member('x3')] },
   { uuid: 'g2', name: 'alpha', clients: ['x2', 'x1', 'x3', 'x4', 'x5', 'x6'].map(member) },
@@ -64,6 +64,22 @@ describe('staff XPM group filters', () => {
     expect(await groupOptions(runtime)).toStrictEqual(available);
   });
 
+  it('excludes a member missing from the XPM active list even when the local catalogue still offers the client', async () => {
+    const snapshot = [
+      { uuid: 'g1', name: 'Example', clients: [{ ...member('x1'), active: false }, member('x2')] },
+    ];
+    await sql('UPDATE xpm_client_groups SET groups_json=? WHERE id=1')
+      .bind(JSON.stringify(snapshot))
+      .run();
+    expect(await groupOptions(runtime)).toStrictEqual({
+      generation: 23,
+      groups: [{ uuid: 'g1', name: 'Example', clientIds: ['local-b'] }],
+    });
+    await sql(
+      "UPDATE xpm_client_groups SET groups_json=json_remove(groups_json,'$[0].clients[1].active') WHERE id=1",
+    ).run();
+    expect(await groupOptions(runtime)).toStrictEqual(hidden);
+  });
   it('filters before the 2,000-client limit and keeps client search and jobs inside the group', async () => {
     await env.DB.batch([
       sql("UPDATE xpm_catalogue_control SET source='legacy' WHERE id=1"),

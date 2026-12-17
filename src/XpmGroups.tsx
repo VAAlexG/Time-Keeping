@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ClientGroup, GroupReport, GroupTime } from '../server/xpm-groups/types';
+import type { GroupReport, GroupTime } from '../server/xpm-groups/types';
 import { api, ApiError } from './api';
 import { formatDate, formatDuration, formatTime } from './format';
 import {
@@ -8,16 +8,18 @@ import {
   groupTotals,
   matchingGroups,
   matchesName,
+  membershipScope,
   monthToDate,
   rangeError,
   type GroupRange,
+  type DirectoryGroup,
 } from './xpm-groups-report';
 import './xpm-groups.css';
 
 type Props = { csrf: string; isAdmin: boolean; onSynced?: () => void };
 type Time = Omit<GroupTime, 'localId'> | null;
 
-function downloadCsv(groups: ClientGroup[], range: GroupRange) {
+function downloadCsv(groups: DirectoryGroup[], range: GroupRange) {
   const file = new Blob(['\uFEFF', groupCsv(groups, range)], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(file);
   const link = document.createElement('a');
@@ -130,6 +132,66 @@ function displayName(name: string, query: string) {
   return matchesName(name, query) ? <mark>{name}</mark> : name;
 }
 
+export function MembershipFilter({
+  scope,
+  includeOutside,
+  onChange,
+  isAdmin,
+}: {
+  scope: ReturnType<typeof membershipScope>;
+  includeOutside: boolean;
+  onChange: (include: boolean) => void;
+  isAdmin: boolean;
+}) {
+  const { unchecked, outsideClients, outsideMemberships } = scope;
+  return (
+    <div className="xg-scope">
+      <div aria-live="polite">
+        <strong>
+          {unchecked
+            ? 'Active membership not yet checked'
+            : includeOutside
+              ? 'All group members'
+              : 'Active clients only'}
+        </strong>
+        {unchecked && (
+          <p className="xg-note">
+            Showing members from the previous sync.{' '}
+            {isAdmin
+              ? 'Sync to check active membership.'
+              : 'Ask an administrator to sync to check active membership.'}
+          </p>
+        )}
+        {outsideClients > 0 && (
+          <p className="xg-note">
+            {outsideClients} {outsideClients === 1 ? 'client' : 'clients'} outside Xero’s active
+            list
+            {' · '}
+            {outsideMemberships} {outsideMemberships === 1 ? 'membership' : 'memberships'}{' '}
+            {includeOutside ? 'included' : 'hidden'}
+          </p>
+        )}
+      </div>
+      {outsideClients > 0 && (
+        <label>
+          <input
+            type="checkbox"
+            checked={includeOutside}
+            onChange={(event) => onChange(event.target.checked)}
+          />
+          Include clients outside the active list
+        </label>
+      )}
+    </div>
+  );
+}
+
+function outsideSummary(group: DirectoryGroup) {
+  if (group.hiddenMembers) return ` · ${group.hiddenMembers} more outside the active list`;
+  const outside = group.clients.filter((client) => client.active === false).length;
+  return outside ? ` · ${outside} outside the active list` : '';
+}
+
 function TimeValues({ time }: { time: Time }) {
   return (
     <>
@@ -149,7 +211,7 @@ function TimeValues({ time }: { time: Time }) {
   );
 }
 
-export function GroupHours({ groups, search = '' }: { groups: ClientGroup[]; search?: string }) {
+export function GroupHours({ groups, search = '' }: { groups: DirectoryGroup[]; search?: string }) {
   const totals = groupTotals(groups);
   return (
     <div className="xg-hours">
@@ -166,8 +228,8 @@ export function GroupHours({ groups, search = '' }: { groups: ClientGroup[]; sea
       </div>
       <p className="xg-note">
         {!totals.time && 'No clients in this selection are linked to Timekeeper. '}
-        The report uses current group membership. It includes completed Timekeeper entries for
-        linked clients and excludes draft amendments.
+        The report uses the selected clients from the latest group sync. It includes completed
+        Timekeeper entries for linked clients and excludes draft amendments.
         {totals.linked < totals.members &&
           ' A dash means time is unavailable for an unlinked client.'}
         {totals.memberships > totals.members &&
@@ -187,16 +249,25 @@ export function GroupHours({ groups, search = '' }: { groups: ClientGroup[]; sea
               <div>
                 <strong>{displayName(group.name, search)}</strong>
                 <small>
-                  {linked} of {group.clients.length} linked
+                  {linked} of {group.clients.length} linked{outsideSummary(group)}
                 </small>
               </div>
               <TimeValues time={time} />
             </summary>
-            {group.clients.length === 0 && <p className="xg-note">No members in this group.</p>}
+            {group.clients.length === 0 && (
+              <p className="xg-note">
+                {group.hiddenMembers
+                  ? 'No active clients in this group.'
+                  : 'No members in this group.'}
+              </p>
+            )}
             {group.clients.map((client) => (
               <div key={client.uuid} className="xg-time-row xg-member">
                 <div>
                   {displayName(client.name, search)}
+                  {client.active === false && (
+                    <small className="xg-outside">Outside Xero’s active list</small>
+                  )}
                   <small>
                     {client.time
                       ? `${client.time.entryCount} ${client.time.entryCount === 1 ? 'entry' : 'entries'}`
@@ -218,7 +289,7 @@ export function GroupDirectory({
   search = '',
   viewTime,
 }: {
-  groups: ClientGroup[];
+  groups: DirectoryGroup[];
   search?: string;
   viewTime: (id: string) => void;
 }) {
@@ -232,6 +303,7 @@ export function GroupDirectory({
               <h3>{displayName(group.name, search)}</h3>
               <p>
                 {members} {members === 1 ? 'client' : 'clients'} · {linked} linked
+                {outsideSummary(group)}
               </p>
               <button
                 type="button"
@@ -247,6 +319,9 @@ export function GroupDirectory({
                 {group.clients.map((client) => (
                   <li key={client.uuid}>
                     {displayName(client.name, search)}
+                    {client.active === false && (
+                      <small className="xg-outside">Outside Xero’s active list</small>
+                    )}
                     {linked > 0 && linked < members && (
                       <small className={client.time ? 'is-linked' : ''}>
                         {client.time ? 'Linked' : 'Unlinked'}
@@ -256,7 +331,11 @@ export function GroupDirectory({
                 ))}
               </ul>
             ) : (
-              <p>No members in this group.</p>
+              <p>
+                {group.hiddenMembers
+                  ? 'No active clients in this group.'
+                  : 'No members in this group.'}
+              </p>
             )}
           </article>
         );
@@ -273,13 +352,16 @@ export default function XpmGroups(props: Props) {
   const [showTime, setShowTime] = useState(false);
   const tools = useRef<HTMLDivElement>(null);
   const [dates, setDates] = useState(() => monthToDate());
-  const groups = useMemo(() => {
+  const [includeOutside, setIncludeOutside] = useState(false);
+  const sorted = useMemo(() => {
     const collator = new Intl.Collator('en-AU', { sensitivity: 'base', numeric: true });
     const byName = (a: { name: string }, b: { name: string }) => collator.compare(a.name, b.name);
     return (report?.groups ?? [])
       .map((group) => ({ ...group, clients: [...group.clients].sort(byName) }))
       .sort(byName);
   }, [report]);
+  const scope = useMemo(() => membershipScope(sorted, includeOutside), [sorted, includeOutside]);
+  const { groups } = scope;
   const selected = groups.some((group) => group.uuid === groupId) ? groupId : '';
   const visible = useMemo(
     () => matchingGroups(groups, selected, search),
@@ -352,17 +434,27 @@ export default function XpmGroups(props: Props) {
       )}
       {hasSnapshot && (
         <>
+          {groups.length > 0 && (
+            <MembershipFilter
+              scope={scope}
+              includeOutside={includeOutside}
+              onChange={setIncludeOutside}
+              isAdmin={isAdmin}
+            />
+          )}
           <dl className="xg-counts">
             <div>
               <dt>Groups</dt>
               <dd>{groups.length}</dd>
             </div>
             <div>
-              <dt>Unique clients</dt>
+              <dt>
+                {!includeOutside && !scope.unchecked ? 'Unique active clients' : 'Unique clients'}
+              </dt>
               <dd>{totals.members}</dd>
             </div>
             <div>
-              <dt>Memberships</dt>
+              <dt>{!includeOutside && !scope.unchecked ? 'Active memberships' : 'Memberships'}</dt>
               <dd>{totals.memberships}</dd>
             </div>
             <div>
@@ -470,7 +562,9 @@ export default function XpmGroups(props: Props) {
                     Clear filters
                   </button>
                 )}
-                {search.trim() && <span>Results include every member of each matching group.</span>}
+                {search.trim() && (
+                  <span>Results include the selected members of each matching group.</span>
+                )}
               </div>
               {!visible.length ? (
                 <p className="empty">No groups or clients match these filters.</p>
@@ -487,7 +581,7 @@ export default function XpmGroups(props: Props) {
                         each membership and counts shared time once.
                       </>
                     ) : (
-                      'The directory and CSV include every member of the selected groups. Time appears once clients are linked to Timekeeper.'
+                      'The CSV uses the same filters. Time appears once clients are linked to Timekeeper.'
                     )}
                   </p>
                   {showTime ? (
