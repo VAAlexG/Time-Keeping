@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { secureHeaders } from 'hono/secure-headers';
 import { z } from 'zod';
-import { importCatalogCsv, syncFromFyi } from '../server/catalog-sync';
+import { importCatalogCsv } from '../server/catalog-sync';
 import { buildClientTimePdf } from '../server/client-report';
 import {
   CloseAmendmentProblem,
@@ -1689,40 +1689,25 @@ export function createApp(
     const denied = requireAdmin(context);
     if (denied) return denied;
     const store = new D1TimeStore(context.env.DB);
-    const [clients, jobs, internalActivities, latestSync, catalogue] = await Promise.all([
+    const [clients, jobs, internalActivities, catalogue] = await Promise.all([
       store.listClients(),
       store.listJobs(),
       store.listInternalActivities(),
-      store.latestSync(),
       catalogueSource(context.env.DB),
     ]);
     return context.json({
       clients,
       jobs,
       internalActivities,
-      latestSync,
       source: catalogue.source,
       generation: catalogue.generation,
-      fyiConfigured: Boolean(context.env.FYI_ACCESS_ID && context.env.FYI_ACCESS_SECRET),
     });
   });
-  app.post('/api/admin/fyi-sync', async (context) => {
+  // A stale browser may still offer this action. Never read old credentials or start a sync.
+  app.post('/api/admin/fyi-sync', (context) => {
     const denied = requireAdmin(context);
     if (denied) return denied;
-    await requireLegacyCatalogueSource(context.env.DB);
-    if (!context.env.FYI_ACCESS_ID || !context.env.FYI_ACCESS_SECRET)
-      return context.json({ error: 'FYI integration credentials are not configured.' }, 503);
-    const counts = await syncFromFyi(
-      new D1TimeStore(context.env.DB),
-      {
-        baseUrl: context.env.FYI_API_BASE_URL || 'https://api-ap-southeast-2.fyi.app/external',
-        accessId: context.env.FYI_ACCESS_ID,
-        accessSecret: context.env.FYI_ACCESS_SECRET,
-        applicationId: context.env.FYI_APPLICATION_ID,
-      },
-      'manual',
-    );
-    return context.json({ counts });
+    return context.json({ error: 'This catalogue integration has been retired.' }, 410);
   });
   app.post('/api/admin/catalog-import', async (context) => {
     const denied = requireAdmin(context);
@@ -2181,23 +2166,6 @@ export async function runScheduledReport(env: Env, scheduledTime = Date.now()) {
     schedule: await new D1ScheduleStore(env.DB, () => now).listOccurrences(weekStart),
   });
 }
-export async function runScheduledFyiSync(env: Env) {
-  if ((await catalogueSource(env.DB)).source === 'xpm') return null;
-  if (!env.FYI_ACCESS_ID || !env.FYI_ACCESS_SECRET) {
-    console.warn(JSON.stringify({ event: 'fyi_sync_skipped', reason: 'not_configured' }));
-    return null;
-  }
-  return syncFromFyi(
-    new D1TimeStore(env.DB),
-    {
-      baseUrl: env.FYI_API_BASE_URL || 'https://api-ap-southeast-2.fyi.app/external',
-      accessId: env.FYI_ACCESS_ID,
-      accessSecret: env.FYI_ACCESS_SECRET,
-      applicationId: env.FYI_APPLICATION_ID,
-    },
-    'scheduled',
-  );
-}
 export async function runScheduledFinalization(env: Env, scheduledTime = Date.now()) {
   return finalizeWeeklyReport({
     db: env.DB,
@@ -2328,12 +2296,7 @@ export default {
     else if (controller.cron === '5 14 * * *')
       context.waitUntil(runScheduledScheduleGeneration(env));
     else if (controller.cron === '15 16 * * *')
-      context.waitUntil(
-        Promise.allSettled([
-          runScheduledFyiSync(env),
-          runScheduledXeroCatalogue(env, controller.scheduledTime),
-        ]),
-      );
+      context.waitUntil(runScheduledXeroCatalogue(env, controller.scheduledTime));
     else context.waitUntil(runScheduledDurableOutboxes(env, controller.scheduledTime));
   },
 } satisfies ExportedHandler<Env>;

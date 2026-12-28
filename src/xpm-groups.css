@@ -171,6 +171,16 @@
 .xg-directory li .is-linked {
   color: var(--growth);
 }
+.xg-staff {
+  margin: 18px 0;
+}
+.xg-staff h3 {
+  margin: 0;
+  font-size: 1.08rem;
+}
+.xg-staff .xg-time-row {
+  border-bottom: 1px solid var(--line);
+}
 .xg-hours details {
   border-top: 1px solid var(--line);
 }

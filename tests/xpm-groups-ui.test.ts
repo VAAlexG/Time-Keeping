@@ -2,7 +2,12 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { ClientGroup, GroupReport } from '../server/xpm-groups/types';
-import XpmGroups, { GroupDirectory, GroupHours, MembershipFilter } from '../src/XpmGroups';
+import XpmGroups, {
+  GroupDirectory,
+  GroupHours,
+  GroupStaffHours,
+  MembershipFilter,
+} from '../src/XpmGroups';
 import {
   autoSyncDue,
   groupCsv,
@@ -11,6 +16,8 @@ import {
   membershipScope,
   monthToDate,
   rangeError,
+  staffCsv,
+  staffReport,
 } from '../src/xpm-groups-report';
 
 const shared = {
@@ -25,6 +32,65 @@ const groups: ClientGroup[] = [
   { uuid: 'g3', name: 'Other', clients: [] },
 ];
 const range = { from: '2026-12-01', to: '2026-12-17' };
+
+describe('Regular staff reports', () => {
+  const first = {
+    name: 'Taylor',
+    staffId: 'internal-first',
+    clients: [{ uuid: shared.uuid, time: { ...shared.time, entryCount: 1, nonBillableMs: 0 } }],
+  };
+  const second = {
+    name: '=Morgan',
+    staffId: 'internal-second',
+    clients: [{ uuid: shared.uuid, time: { ...shared.time, entryCount: 2, billableMs: 0 } }],
+  };
+  const staff = [first, second];
+
+  it('counts overlapping groups once and exports only matching staff and clients', () => {
+    const snapshot = structuredClone(groups);
+    const view = staffReport(groups, staff);
+    expect(view.options).toHaveLength(2);
+    expect(view.people.map((p) => p.total)).toMatchObject([
+      { entryCount: 1, billableMs: 3600000, nonBillableMs: 0 },
+      { entryCount: 2, billableMs: 0, nonBillableMs: 900000 },
+    ]);
+    expect(view.people[0].rows[0].groups).toEqual(['North Family', 'Holdings']);
+    const csv = staffCsv(view.people, range);
+    expect(csv.trim().split('\n')).toHaveLength(3);
+    expect(csv).toContain("'=Morgan");
+    expect(csv).not.toContain('internal-');
+    const html = renderToStaticMarkup(
+      createElement(GroupStaffHours, { people: view.people, range, disabled: false }),
+    );
+    for (const label of ['Hours by staff member', 'Taylor', '=Morgan', 'Download staff CSV'])
+      expect(html).toContain(label);
+    expect(html).not.toContain('Pilot');
+    const one = staffReport(groups, staff, second.staffId, shared.uuid);
+    expect(groupTotals(one.visible)).toMatchObject({
+      members: 1,
+      memberships: 2,
+      time: { entryCount: 2, billableMs: 0, nonBillableMs: 900000 },
+    });
+    expect(staffCsv(one.people, range)).not.toContain('Taylor');
+    expect(groupCsv(one.visible, range, false, one.selected?.name)).toContain("'=Morgan");
+    expect(groups).toEqual(snapshot);
+  });
+  it('preserves unlinked status, zeros and membership scope when selecting one person', () => {
+    const zero = { uuid: 'quiet', name: 'Quiet', time: { ...shared.time, localId: 'quiet' } };
+    const subset = [{ ...groups[0], clients: [unlinked, zero] }];
+    const view = staffReport(subset, staff, first.staffId);
+    expect(view.visible[0].clients[0].time).toBeNull();
+    expect(view.visible[0].clients[1].time).toEqual({
+      localId: 'quiet',
+      entryCount: 0,
+      billableMs: 0,
+      nonBillableMs: 0,
+    });
+    expect(view.people[0].rows).toEqual([]);
+    expect(staffCsv(view.people, range)).not.toContain(shared.name);
+    expect(staffReport(subset, staff).people).toEqual([]);
+  });
+});
 
 describe('XPM group directory', () => {
   it('names pilot hours explicitly and shows the seconds from a short pilot timer', () => {

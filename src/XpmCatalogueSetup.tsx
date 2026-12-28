@@ -914,8 +914,8 @@ export default function XpmCatalogueSetup({
                 existing jobs have no mapping in this snapshot; they remain unchanged.
               </p>
               <p>
-                Switching the source prevents further FYI and CSV catalogue imports. This action
-                does not send time to Xero.
+                Switching to Practice Manager prevents further imports from the previous catalogue.
+                This action does not send time to Xero.
               </p>
               <label>
                 Type <strong>{preview.confirmation}</strong> to confirm

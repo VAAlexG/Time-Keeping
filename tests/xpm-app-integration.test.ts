@@ -1,12 +1,20 @@
+import {
+  createExecutionContext,
+  createScheduledController,
+  waitOnExecutionContext,
+} from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { PracticeSettings } from '../src/App';
+import type { Catalog } from '../src/types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { D1TimeStore } from '../server/d1-store';
 import { latestFridayCutoff } from '../server/time';
 import { encrypt } from '../server/xero/crypto';
 import { XPM_SCOPES } from '../server/xpm/types';
-import {
+import worker, {
   createApp,
-  runScheduledFyiSync,
   runScheduledXeroProjects,
   runScheduledXeroCatalogue,
 } from '../worker/index';
@@ -300,6 +308,55 @@ async function fixture() {
 }
 
 describe('mounted runtime boundaries', () => {
+  it('retires manual and nightly catalogue sync even with old credentials and keeps historical settings usable', async () => {
+    const f = await fixture();
+    const config = {
+      ...f.config,
+      FYI_ACCESS_ID: 'synthetic-fyi-id',
+      FYI_ACCESS_SECRET: 'synthetic-fyi-secret',
+    };
+    const employee = await signIn(config, EMPLOYEE);
+    const path = '/api/admin/fyi-sync';
+    expect((await call(config, employee, path, {})).status).toBe(403);
+    expect((await call(config, { ...f.session, csrf: '' }, path, {})).status).toBe(403);
+    expect((await call(config, f.session, path, {})).status).toBe(410);
+    expect((await call(config, employee, '/api/admin/catalog-import', {})).status).toBe(403);
+    const context = createExecutionContext();
+    worker.scheduled(
+      createScheduledController({ cron: '15 16 * * *', scheduledTime: new Date(f.now) }),
+      config,
+      context,
+    );
+    await waitOnExecutionContext(context);
+    expect(f.fetcher).not.toHaveBeenCalled();
+    expect(
+      await env.DB.prepare("SELECT count(*) AS n FROM sync_runs WHERE source='fyi'").first('n'),
+    ).toBe(0);
+    const data = await good<Catalog>(config, f.session, '/api/admin/practice');
+    expect(data.source).toBe('legacy');
+    expect(data).not.toHaveProperty('fyiConfigured');
+    expect(data).not.toHaveProperty('latestSync');
+    expect(data.jobs).toContainEqual(
+      expect.objectContaining({ id: f.ids.legacyJob, source: 'fyi', active: true }),
+    );
+    for (const source of ['legacy', 'xpm'] as const) {
+      const html = renderToStaticMarkup(
+        createElement(PracticeSettings, {
+          csrf: f.session.csrf,
+          data: { ...data, source },
+          exceptions: [],
+          load: async () => {},
+        }),
+      );
+      expect(html).not.toMatch(/FYI|Import CSV|type="file"|Read-only master data|Never synced/i);
+      expect(html).toContain('Internal activities');
+      expect(html).toContain('Needs attention');
+      expect(html).toContain('Billable settings');
+      expect(html).toContain('Historical unmatched job');
+      expect(html.includes('Practice Manager catalogue')).toBe(source === 'xpm');
+    }
+  });
+
   it('requires admin, CSRF and explicit broader-consent acknowledgement, and remains denied by proof mode', async () => {
     const config = bindings({
       XPM_ENABLED: 'false',
@@ -390,16 +447,8 @@ describe('mounted runtime boundaries', () => {
       notes: 'edited note only',
     });
     f.fetcher.mockClear();
-    const configuredFyi = {
-      ...f.config,
-      FYI_ACCESS_ID: 'synthetic-fyi-id',
-      FYI_ACCESS_SECRET: 'synthetic-fyi-secret',
-    };
-    expect((await call(configuredFyi, f.session, '/api/admin/fyi-sync', {})).status).toBe(409);
-    expect((await call(configuredFyi, f.session, '/api/admin/catalog-import', {})).status).toBe(
-      409,
-    );
-    expect(await runScheduledFyiSync(configuredFyi)).toBeNull();
+    expect((await call(f.config, f.session, '/api/admin/fyi-sync', {})).status).toBe(410);
+    expect((await call(f.config, f.session, '/api/admin/catalog-import', {})).status).toBe(409);
     expect(
       (await call(f.config, f.session, `/api/projects/review/${prior.id}/approve`, {})).status,
     ).toBe(409);

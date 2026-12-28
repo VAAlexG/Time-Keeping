@@ -11,6 +11,8 @@ import {
   membershipScope,
   monthToDate,
   rangeError,
+  staffReport,
+  staffCsv,
   type GroupRange,
   type DirectoryGroup,
 } from './xpm-groups-report';
@@ -19,12 +21,12 @@ import './xpm-groups.css';
 type Props = { csrf: string; isAdmin: boolean; onSynced?: () => void; showPilot?: boolean };
 type Time = Omit<GroupTime, 'localId'> | null;
 
-function downloadCsv(groups: DirectoryGroup[], range: GroupRange) {
-  const file = new Blob(['\uFEFF', groupCsv(groups, range)], { type: 'text/csv;charset=utf-8' });
+function downloadCsv(csv: string, range: GroupRange, kind = 'groups') {
+  const file = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(file);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `client-groups-${range.from}-to-${range.to}.csv`;
+  link.download = `client-${kind}-${range.from}-to-${range.to}.csv`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -372,12 +374,56 @@ export function GroupDirectory({
   );
 }
 
+export function GroupStaffHours({
+  people,
+  range,
+  disabled,
+}: {
+  people: ReturnType<typeof staffReport>['people'];
+  range: GroupRange;
+  disabled: boolean;
+}) {
+  if (!people.length) return null;
+  return (
+    <section className="xg-staff" aria-label="Hours by staff member">
+      <div className="xg-tools">
+        <h3>Hours by staff member</h3>
+        <button
+          type="button"
+          className="button secondary compact"
+          disabled={disabled || !people.some((person) => person.rows.length)}
+          onClick={() => downloadCsv(staffCsv(people, range), range, 'staff-hours')}
+        >
+          Download staff CSV
+        </button>
+      </div>
+      {people.map((person) => (
+        <div key={person.staffId} className="xg-time-row">
+          <div>
+            <strong>{person.name}</strong>
+            <small>
+              {person.total.entryCount} completed{' '}
+              {person.total.entryCount === 1 ? 'entry' : 'entries'}
+            </small>
+          </div>
+          <TimeValues time={person.total} pilot={false} />
+        </div>
+      ))}
+      <p className="xg-note">
+        The staff CSV lists each client once per staff member, even across multiple groups.
+      </p>
+    </section>
+  );
+}
+
 export default function XpmGroups(props: Props) {
   const { isAdmin, csrf } = props;
   const { report, busy, error, load } = useGroupReport(props);
   const [search, setSearch] = useState('');
   const [groupId, setGroupId] = useState('');
   const [showTime, setShowTime] = useState(false);
+  const [staffId, setStaffId] = useState('');
+  const [clientId, setClientId] = useState('');
   const tools = useRef<HTMLDivElement>(null);
   const [dates, setDates] = useState(() => monthToDate());
   const [includeOutside, setIncludeOutside] = useState(false);
@@ -391,16 +437,22 @@ export default function XpmGroups(props: Props) {
   const scope = useMemo(() => membershipScope(sorted, includeOutside), [sorted, includeOutside]);
   const { groups } = scope;
   const selected = groups.some((group) => group.uuid === groupId) ? groupId : '';
-  const visible = useMemo(
+  const matches = useMemo(
     () => matchingGroups(groups, selected, search),
     [groups, selected, search],
   );
+  const breakdown = useMemo(
+    () => staffReport(matches, report?.staff, staffId, clientId),
+    [matches, report?.staff, staffId, clientId],
+  );
+  const visible = showTime ? breakdown.visible : matches;
   const totals = useMemo(() => groupTotals(groups), [groups]);
   const changed = dates.from !== report?.from || dates.to !== report?.to;
   const validation = rangeError(dates);
   const canSync = report?.enabled && report.connectionRevision !== null;
   const hasSnapshot = report && report.syncedAt !== null;
-  const filtered = !!search.trim() || !!selected;
+  const filtered =
+    !!search.trim() || !!selected || (showTime && !!(breakdown.selected || breakdown.clientId));
   return (
     <section className="panel xpm-groups" aria-labelledby="xg-title">
       <header>
@@ -512,7 +564,17 @@ export default function XpmGroups(props: Props) {
                   className="button secondary compact"
                   type="button"
                   disabled={!visible.length || !!busy || (showTime && changed)}
-                  onClick={() => downloadCsv(visible, report)}
+                  onClick={() =>
+                    downloadCsv(
+                      groupCsv(
+                        visible,
+                        report,
+                        false,
+                        showTime ? breakdown.selected?.name : undefined,
+                      ),
+                      report,
+                    )
+                  }
                 >
                   Download CSV
                 </button>
@@ -520,7 +582,13 @@ export default function XpmGroups(props: Props) {
               <div className="xg-filters">
                 <label>
                   Client group
-                  <select value={selected} onChange={(e) => setGroupId(e.target.value)}>
+                  <select
+                    value={selected}
+                    onChange={(e) => {
+                      setGroupId(e.target.value);
+                      setClientId('');
+                    }}
+                  >
                     <option value="">All groups</option>
                     {groups.map((group) => (
                       <option key={group.uuid} value={group.uuid}>
@@ -535,10 +603,45 @@ export default function XpmGroups(props: Props) {
                     type="search"
                     value={search}
                     placeholder="Group or client name"
-                    onChange={(e) => setSearch(e.target.value)}
+                    onChange={(e) => {
+                      setSearch(e.target.value);
+                      setClientId('');
+                    }}
                   />
                 </label>
               </div>
+              {showTime && (
+                <div className="xg-filters">
+                  <label>
+                    Report client
+                    <select
+                      value={breakdown.clientId}
+                      onChange={(e) => setClientId(e.target.value)}
+                    >
+                      <option value="">All clients</option>
+                      {breakdown.options.map((c) => (
+                        <option key={c.uuid} value={c.uuid}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Staff member
+                    <select
+                      value={breakdown.selected?.staffId ?? ''}
+                      onChange={(e) => setStaffId(e.target.value)}
+                    >
+                      <option value="">All staff</option>
+                      {report.staff?.map((p) => (
+                        <option key={p.staffId} value={p.staffId}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
               {showTime && (
                 <form
                   className="xg-range"
@@ -589,6 +692,8 @@ export default function XpmGroups(props: Props) {
                     className="link-button"
                     onClick={() => {
                       setGroupId('');
+                      setClientId('');
+                      setStaffId('');
                       setSearch('');
                     }}
                   >
@@ -618,13 +723,18 @@ export default function XpmGroups(props: Props) {
                     )}
                   </p>
                   {showTime ? (
-                    <GroupHours groups={visible} search={search} />
+                    <>
+                      <GroupStaffHours people={breakdown.people} range={report} disabled={!!busy} />
+                      <GroupHours groups={visible} search={search} />
+                    </>
                   ) : (
                     <GroupDirectory
                       groups={visible}
                       search={search}
                       viewTime={(id) => {
                         setGroupId(id);
+                        setClientId('');
+                        setStaffId('');
                         setSearch('');
                         setShowTime(true);
                         tools.current?.scrollIntoView({ block: 'center' });

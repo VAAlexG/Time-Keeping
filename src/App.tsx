@@ -33,7 +33,6 @@ import type {
   FinalizedReportSummary,
   HistoryData,
   ManualEntryPayload,
-  PracticeData,
   PriorityAssignee,
   PriorityItem,
   ScheduleOccurrence,
@@ -1190,8 +1189,8 @@ function Dashboard({
           <div className="catalog-empty">
             <strong>No work catalogue is available yet.</strong>
             <p>
-              An administrator can sync FYI or import the client and job CSV. Internal activities
-              remain available after the database migration.
+              Ask a practice administrator to check your client and job catalogue or enable an
+              internal activity.
             </p>
           </div>
         )}
@@ -3804,12 +3803,9 @@ function Practice({
   csrf: string;
   onAmendmentChanged: () => Promise<void> | void;
 }) {
-  const [data, setData] = useState<PracticeData | null>(null);
+  const [data, setData] = useState<Catalog | null>(null);
   const [exceptions, setExceptions] = useState<{ entry: Entry; reasons: string[] }[]>([]);
   const [amendments, setAmendments] = useState<CloseAmendmentAdminData | null>(null);
-  const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [newActivity, setNewActivity] = useState('');
   const [amendmentBusy, setAmendmentBusy] = useState('');
   const [amendmentMessage, setAmendmentMessage] = useState('');
   const [amendmentError, setAmendmentError] = useState('');
@@ -3821,7 +3817,7 @@ function Practice({
   });
   const load = useCallback(async () => {
     const [practice, exceptionData, amendmentData] = await Promise.all([
-      api<PracticeData>('/api/admin/practice'),
+      api<Catalog>('/api/admin/practice'),
       api<{ exceptions: { entry: Entry; reasons: string[] }[] }>('/api/admin/exceptions'),
       api<CloseAmendmentAdminData>('/api/admin/close-amendments'),
     ]);
@@ -3841,55 +3837,6 @@ function Practice({
   useEffect(() => {
     void load();
   }, [load]);
-  async function sync() {
-    setBusy(true);
-    setMessage('');
-    try {
-      await api('/api/admin/fyi-sync', { method: 'POST' }, csrf);
-      setMessage('FYI sync completed.');
-      await load();
-    } catch (caught) {
-      setMessage(caught instanceof Error ? caught.message : 'FYI sync failed.');
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function importCsv(file?: File) {
-    if (!file) return;
-    setBusy(true);
-    setMessage('');
-    try {
-      const csv = await file.text();
-      await api(
-        '/api/admin/catalog-import',
-        { method: 'POST', headers: { 'Content-Type': 'text/csv' }, body: csv },
-        csrf,
-      );
-      setMessage('CSV catalogue imported.');
-      await load();
-    } catch (caught) {
-      setMessage(caught instanceof Error ? caught.message : 'CSV import failed.');
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function saveActivity(name: string, active: boolean, id?: string) {
-    await api(
-      '/api/admin/internal-activities',
-      { method: 'POST', body: JSON.stringify({ id, name, active }) },
-      csrf,
-    );
-    setNewActivity('');
-    await load();
-  }
-  async function setDefault(id: string, billable: boolean) {
-    await api(
-      `/api/admin/jobs/${id}/billable-default`,
-      { method: 'PUT', body: JSON.stringify({ billable }) },
-      csrf,
-    );
-    await load();
-  }
   async function openAmendmentWindow(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (
@@ -3966,9 +3913,6 @@ function Practice({
     }
   }
   if (!data || !amendments) return <div className="loading">Loading practice settings...</div>;
-  const syncSummary = data.latestSync
-    ? `${data.latestSync.status} ${new Date(data.latestSync.startedAt).toLocaleString('en-AU')}`
-    : 'Never synced';
   return (
     <div className="practice-grid">
       <section className="panel span-wide amendment-admin" aria-labelledby="amendment-admin-title">
@@ -4113,59 +4057,42 @@ function Practice({
           )}
         </div>
       </section>
-      <section className="panel span-wide">
-        <div className="panel-heading">
-          <div>
-            <p className="eyebrow">Read-only master data</p>
-            <h2>{data.source === 'xpm' ? 'Practice Manager catalogue' : 'FYI clients and jobs'}</h2>
-          </div>
-          <span className={`sync-badge ${data.latestSync?.status ?? ''}`}>{syncSummary}</span>
-        </div>
-        <p className="muted">
-          {data.clients.filter((item) => item.active).length} active clients ·{' '}
-          {data.jobs.filter((item) => item.active).length} active jobs
-        </p>
-        <div className="admin-actions">
-          <button
-            className="button gold"
-            disabled={busy || !data.fyiConfigured || data.source === 'xpm'}
-            onClick={sync}
-          >
-            {busy ? 'Working...' : 'Sync FYI now'}
-          </button>
-          <label className="button secondary file-button">
-            Import CSV
-            <input
-              type="file"
-              accept=".csv,text/csv"
-              disabled={busy || data.source === 'xpm'}
-              onChange={(e) => void importCsv(e.target.files?.[0])}
-            />
-          </label>
-        </div>
-        {data.source === 'xpm' && (
-          <div className="message success">
-            The reviewed Practice Manager catalogue supplies new work choices. Review updates in
-            Practice Manager setup. FYI and CSV imports are disabled; earlier records and time
-            history are retained.
-          </div>
-        )}
-        {!data.fyiConfigured && data.source !== 'xpm' && (
-          <div className="message warning">
-            Configure the FYI access credentials to enable API sync. CSV import is available now.
-          </div>
-        )}
-        {data.latestSync?.errorMessage && (
-          <div className="message error">{data.latestSync.errorMessage}</div>
-        )}
-        {message && (
-          <div
-            className={`message ${message.toLowerCase().includes('fail') || message.toLowerCase().includes('unable') ? 'error' : 'success'}`}
-          >
-            {message}
-          </div>
-        )}
-      </section>
+      <PracticeSettings data={data} exceptions={exceptions} csrf={csrf} load={load} />
+    </div>
+  );
+}
+
+export function PracticeSettings({
+  data,
+  exceptions,
+  csrf,
+  load,
+}: {
+  data: Catalog;
+  exceptions: { entry: Entry; reasons: string[] }[];
+  csrf: string;
+  load: () => Promise<void>;
+}) {
+  const [newActivity, setNewActivity] = useState('');
+  async function saveActivity(name: string, active: boolean, id?: string) {
+    await api(
+      '/api/admin/internal-activities',
+      { method: 'POST', body: JSON.stringify({ id, name, active }) },
+      csrf,
+    );
+    setNewActivity('');
+    await load();
+  }
+  async function setDefault(id: string, billable: boolean) {
+    await api(
+      `/api/admin/jobs/${id}/billable-default`,
+      { method: 'PUT', body: JSON.stringify({ billable }) },
+      csrf,
+    );
+    await load();
+  }
+  return (
+    <>
       <section className="panel">
         <div className="panel-heading">
           <div>
@@ -4232,6 +4159,7 @@ function Practice({
             <p className="eyebrow">Per-job defaults</p>
             <h2>Billable settings</h2>
           </div>
+          {data.source === 'xpm' && <span className="muted">Practice Manager catalogue</span>}
         </div>
         <div className="job-settings">
           {data.jobs
@@ -4255,7 +4183,7 @@ function Practice({
             })}
         </div>
       </section>
-    </div>
+    </>
   );
 }
 

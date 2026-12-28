@@ -22,6 +22,7 @@
     "security:audit": "node scripts/security-audit.mjs",
     "test:security-audit": "node --test scripts/security-audit.test.mjs",
     "xpm:test-config": "node scripts/xpm-read-test-config.mjs",
+    "test:live-upgrade": "node --experimental-sqlite --test scripts/xpm-live-upgrade.test.mjs",
     "test:xpm-test-config": "node --test scripts/xpm-read-test-config.test.mjs"
   },
   "engines": {

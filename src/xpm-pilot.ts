@@ -7,7 +7,7 @@ import type {
 } from '../server/xpm-groups/types';
 import { api } from './api';
 import { toBrisbaneLocalInput, todayBrisbane } from './format';
-import { cell, matchingGroups, matchesName, type GroupRange } from './xpm-groups-report';
+import { staffCsv, matchingGroups, matchesName, type GroupRange } from './xpm-groups-report';
 
 type Change = { current: PilotData; action: PilotAction; csrf: string };
 
@@ -157,40 +157,9 @@ export function pilotView(data: PilotData, group = '', client = '', staff = '') 
 
 export function pilotTeamCsv(
   people: NonNullable<ReturnType<typeof pilotView>['people']>,
-  { from, to }: GroupRange,
+  range: GroupRange,
 ) {
-  const hours = (ms: number) => (ms / 3_600_000).toFixed(7);
-  const rows: (number | string)[][] = [
-    [
-      'Staff member',
-      'Client',
-      'XPM client ID',
-      'Groups in report',
-      'From (Brisbane)',
-      'To (Brisbane)',
-      'Completed entries',
-      'Pilot hours',
-      'Billable hours',
-      'Non-billable hours',
-    ],
-  ];
-  for (const person of people) {
-    for (const { name, uuid, groups, time } of person.rows) {
-      rows.push([
-        person.name,
-        name,
-        uuid,
-        groups.join(' · '),
-        from,
-        to,
-        time.entryCount,
-        hours(time.billableMs + time.nonBillableMs),
-        hours(time.billableMs),
-        hours(time.nonBillableMs),
-      ]);
-    }
-  }
-  return rows.map((row) => row.map(cell).join(',')).join('\r\n') + '\r\n';
+  return staffCsv(people, range, true);
 }
 
 // Prefer the next free half-hour during a simulated day, including when entering several clients.

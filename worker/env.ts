@@ -11,10 +11,6 @@ export interface Env {
   EMAIL_FROM: string;
   WEEKLY_REPORT_RECIPIENT: string;
   REPORT_TEST_RECIPIENT: string;
-  FYI_API_BASE_URL?: string;
-  FYI_ACCESS_ID?: string;
-  FYI_ACCESS_SECRET?: string;
-  FYI_APPLICATION_ID?: string;
   WEEKLY_REPORT_RECIPIENTS?: string;
   XERO_ENABLED?: string;
   XERO_CLIENT_ID?: string;

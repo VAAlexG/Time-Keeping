@@ -4,6 +4,7 @@ export interface GroupReport {
   syncedAt: number | null;
   revision: number;
   groups: ClientGroup[];
+  staff?: GroupStaff[];
   from: string;
   to: string;
 }
@@ -25,6 +26,11 @@ export interface GroupTime {
   billableMs: number;
   nonBillableMs: number;
 }
+export interface GroupStaff {
+  staffId: string;
+  name: string;
+  clients: { uuid: string; time: GroupTime }[];
+}
 export interface GroupOption {
   uuid: string;
   name: string;
@@ -40,11 +46,8 @@ export interface PilotEntry {
   billable: boolean;
   note: string;
 }
-export interface PilotStaff {
-  staffId: string;
-  name: string;
+export interface PilotStaff extends GroupStaff {
   self: boolean;
-  clients: { uuid: string; time: GroupTime }[];
 }
 export interface PilotData {
   team?: PilotStaff[];

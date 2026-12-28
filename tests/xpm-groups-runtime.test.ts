@@ -264,6 +264,7 @@ describe('mounted client group routes', () => {
     const result = await report(viewer);
     expect(result).toEqual({
       enabled: true,
+      staff: [],
       connectionRevision: 7,
       revision: 1,
       syncedAt: expect.any(Number),
@@ -366,6 +367,49 @@ describe('mounted client group routes', () => {
       },
       { ...unlinked, active: true, time: null },
     ]);
+
+    const start = Date.parse('2026-12-15T00:00:00Z');
+    const adminId = (await sql('SELECT id FROM users WHERE email=?')
+      .bind(admin)
+      .first<{ id: string }>())!.id;
+    const before = await saved();
+    await env.DB.batch([
+      sql(
+        "INSERT INTO projects(id,name,name_key,created_at) VALUES('group-project','Test','test',1)",
+      ),
+      sql(`INSERT INTO time_entries
+        (id,project_id,user_id,client_id,start_at,end_at,work_type,billable,notes,
+        created_at,updated_at,segment_root_id,original_start_at,original_end_at)
+        VALUES(?1,'group-project',?2,?3,?4,?5,'client',1,'PRIVATE staff notes',1,1,?1,?4,?5)`).bind(
+        crypto.randomUUID(),
+        adminId,
+        localId,
+        start,
+        start + 60000,
+      ),
+    ]);
+    const { staff } = await report(viewer);
+    expect(staff).toEqual([
+      {
+        name: expect.stringMatching(/^Staff member /),
+        staffId: expect.any(String),
+        clients: [
+          {
+            uuid: member.uuid,
+            time: { localId, entryCount: 1, billableMs: 60000, nonBillableMs: 0 },
+          },
+        ],
+      },
+    ]);
+    expect(JSON.stringify(staff)).not.toMatch(/@|PRIVATE/);
+    expect(staff![0].staffId).not.toBe(adminId);
+    expect((await report()).staff).toEqual(staff);
+    expect((await call(reportPath, { email: employee })).status).toBe(403);
+    expect(await (await call(optionsPath, { email: employee })).json()).toEqual({
+      groups: [],
+      generation: null,
+    });
+    expect(await saved()).toEqual(before);
   });
 });
 

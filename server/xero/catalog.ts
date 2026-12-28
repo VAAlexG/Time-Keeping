@@ -922,7 +922,7 @@ export async function saveEntrySelection(
   if (!entry || entry.work_type !== 'client' || !entry.client_id) {
     throw new XeroProblem(
       'ENTRY_CLASSIFICATION',
-      'Choose a classified client entry before selecting Xero work. The FYI project/activity may remain blank.',
+      'Choose a classified client entry before selecting Xero work. The local job is optional.',
     );
   }
   if (entry.revision !== input.expectedSourceRevision) {

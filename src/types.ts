@@ -189,25 +189,6 @@ export interface DashboardData {
 export interface HistoryData extends Totals {
   entries: Entry[];
 }
-export interface SyncRun {
-  id: string;
-  source: 'fyi' | 'xero' | 'csv';
-  triggerType: 'scheduled' | 'manual' | 'import';
-  status: 'running' | 'succeeded' | 'failed';
-  clientsCreated: number;
-  clientsUpdated: number;
-  clientsArchived: number;
-  jobsCreated: number;
-  jobsUpdated: number;
-  jobsArchived: number;
-  errorMessage: string | null;
-  startedAt: string;
-  completedAt: string | null;
-}
-export interface PracticeData extends Catalog {
-  latestSync: SyncRun | null;
-  fyiConfigured: boolean;
-}
 export interface FinalizedReportSummary {
   weekStart: string;
   weekEnd: string;

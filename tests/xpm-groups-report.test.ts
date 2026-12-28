@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { groupReport } from '../server/xpm-groups/report';
+import { groupReport, groupReportWithStaff } from '../server/xpm-groups/report';
 
 const tenantId = 'tenant-a';
 const member = '10000000-0000-4000-8000-000000000001';
@@ -18,13 +18,24 @@ function entry(
   billable: number,
   workType = 'client',
   draft: string | null = null,
+  userId: string | null = 'employee',
 ) {
   return sql(
     `INSERT INTO time_entries
       (id,project_id,user_id,client_id,start_at,end_at,active_guard,work_type,billable,
        created_at,updated_at,segment_root_id,original_start_at,original_end_at,amendment_window_id)
-     VALUES(?1,'project','employee',?2,?3,?4,?5,?6,?7,1,1,?1,?3,?4,?8)`,
-  ).bind(crypto.randomUUID(), client, from, to, to === null ? 1 : null, workType, billable, draft);
+     VALUES(?1,'project',?9,?2,?3,?4,?5,?6,?7,1,1,?1,?3,?4,?8)`,
+  ).bind(
+    crypto.randomUUID(),
+    client,
+    from,
+    to,
+    to === null ? 1 : null,
+    workType,
+    billable,
+    draft,
+    userId,
+  );
 }
 
 beforeAll(async () => {
@@ -118,6 +129,101 @@ describe('XPM group time report', () => {
     });
     expect(Object.fromEntries(result)).toEqual({
       [noTime]: { localId: 'empty', entryCount: 0, billableMs: 0, nonBillableMs: 0 },
+    });
+  });
+
+  it('retains unattributed and inactive time and keeps staff rows consistent with the clipped combined hours', async () => {
+    const midnight = Date.parse('2027-01-03T00:00:00+10:00');
+    const range = {
+      from: '2027-01-03',
+      to: '2027-01-03',
+      tenantId,
+      clientUuids: [member, member, noTime, unlinked],
+    };
+    await env.DB.batch([
+      entry('inactive', midnight - 60000, midnight + 60000, 1),
+      entry('inactive', midnight, midnight + 360000, 0, 'client', null, 'admin'),
+      entry('inactive', midnight, midnight + 120000, 1, 'client', null, null),
+      entry('empty', midnight + 120000, midnight + 180000, 0),
+      entry('empty', midnight, midnight + 300000, 1, 'internal', null, 'admin'),
+      entry('foreign', midnight, midnight + 300000, 1),
+    ]);
+    const { times, staff } = await groupReportWithStaff(env.DB, range);
+    expect(staff.map((p) => p.name)).toEqual(['Admin', 'Test', 'Unattributed']);
+    expect(new Set(staff.map((p) => p.staffId)).size).toBe(3);
+    expect(staff[0].clients).toEqual([
+      {
+        uuid: member,
+        time: { localId: 'inactive', entryCount: 1, billableMs: 0, nonBillableMs: 360000 },
+      },
+    ]);
+    expect(staff[1].clients).toEqual([
+      {
+        uuid: member,
+        time: { localId: 'inactive', entryCount: 1, billableMs: 60000, nonBillableMs: 0 },
+      },
+      {
+        uuid: noTime,
+        time: { localId: 'empty', entryCount: 1, billableMs: 0, nonBillableMs: 60000 },
+      },
+    ]);
+    expect(staff[2].clients).toEqual([
+      {
+        uuid: member,
+        time: { localId: 'inactive', entryCount: 1, billableMs: 120000, nonBillableMs: 0 },
+      },
+    ]);
+    expect(Object.fromEntries(times)).toEqual({
+      [member]: { localId: 'inactive', entryCount: 3, billableMs: 180000, nonBillableMs: 360000 },
+      [noTime]: { localId: 'empty', entryCount: 1, billableMs: 0, nonBillableMs: 60000 },
+    });
+    const previous = await groupReportWithStaff(env.DB, {
+      ...range,
+      from: '2027-01-02',
+      to: '2027-01-02',
+    });
+    expect(previous.staff).toEqual([{ ...staff[1], clients: [staff[1].clients[0]] }]);
+  });
+
+  it('does not include staff rows for absent or excluded work', async () => {
+    const { staff, times } = await groupReportWithStaff(env.DB, {
+      tenantId,
+      clientUuids: [noTime, unlinked],
+      from: '2026-12-15',
+      to: day.to,
+    });
+    expect(staff).toEqual([]);
+    expect(times.get(noTime)?.entryCount).toBe(0);
+    expect(times.has(unlinked)).toBe(false);
+  });
+
+  it('separates identical display names and refuses oversized results instead of returning partial totals', async () => {
+    const range = { tenantId, clientUuids: [member], from: '2027-02-01', to: '2027-02-01' };
+    const from = Date.parse('2027-02-01T09:00:00+10:00');
+    const users = `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501)
+      INSERT INTO users(id,access_subject,email,display_name,role,created_at,updated_at,last_seen_at)
+      SELECT 'staff'||i,'subject'||i,'private'||i||'@example.test','Same label','employee',1,1,1 FROM n`;
+    const entries = (fromId: number, toId: number) =>
+      sql(`INSERT INTO time_entries
+      (id,project_id,user_id,client_id,start_at,end_at,work_type,billable,
+       created_at,updated_at,segment_root_id,original_start_at,original_end_at)
+      SELECT id,'project',id,'inactive',?1,?2,'client',1,1,1,id,?1,?2 FROM users
+      WHERE id LIKE 'staff%' AND CAST(substr(id,6) AS INTEGER) BETWEEN ?3 AND ?4`).bind(
+        from,
+        from + 60_000,
+        fromId,
+        toId,
+      );
+    await env.DB.batch([sql(users), entries(1, 2)]);
+    const { staff } = await groupReportWithStaff(env.DB, range);
+    expect(staff).toHaveLength(2);
+    expect(staff[0].name).not.toBe(staff[1].name);
+    expect(staff[0].staffId).not.toBe(staff[1].staffId);
+    expect(JSON.stringify(staff)).not.toContain('@');
+    await entries(3, 501).run();
+    await expect(groupReportWithStaff(env.DB, range)).rejects.toMatchObject({
+      code: 'GROUP_REPORT_LIMIT',
+      status: 400,
     });
   });
 

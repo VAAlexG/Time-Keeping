@@ -12,6 +12,8 @@ Search a client or group name, choose a group, or browse the members in the dire
 
 Only established client UUID links in the selected practice count. A dash means unlinked or unavailable. A linked client with no completed entries shows zero. Historical entries of inactive linked clients still count while the client remains a group member. The report clips completed client work at the date boundaries, excludes running timers and draft amendments, and splits billable and non-billable time. It does not import time or submit entries.
 
+For linked clients, choose **Time report**, the reporting period and **Update report**. Filter by **Report client** or **Staff member** to inspect one contribution. The staff breakdown counts each linked client once. Unattributed historical time remains in the total. **Download staff CSV** exports one row per contributing staff member and client. The report contains no individual notes. Only authorised report viewers and administrators have access.
+
 A shared client appears in each group subtotal. The combined total counts its time once. The CSV includes its numeric values on the first visible membership and identifies that group on the other rows.
 
 The time-entry group filter appears with a promoted XPM catalogue and active linked members. Staff only receive groups with selectable clients and their local IDs. Search narrows the selection before display limits. A group is a filter. Entries still refer to actual clients and jobs. Changing the filter preserves the current draft selection.

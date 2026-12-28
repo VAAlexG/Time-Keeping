@@ -554,7 +554,7 @@ export async function previewReview(
         blocking(
           entryId,
           'NOT_CLIENT_WORK',
-          'Only client work with a selected client can be uploaded to Xero Projects; the FYI project/activity may remain blank.',
+          'Only client work with a selected client can be uploaded to Xero Projects. The local job is optional.',
         ),
       );
     }

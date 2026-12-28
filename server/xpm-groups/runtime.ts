@@ -3,7 +3,7 @@ import { accessToken, parsePracticeChoices } from '../xpm/oauth';
 import { requireAdmin, type XpmActor, type XpmEnv, XpmProblem } from '../xpm/types';
 import { boundedJson, CONNECTIONS_URL, requireSuccess, retrySeconds, send } from '../xpm-read/http';
 import { fetchXpmGroups } from './collector';
-import { groupReport } from './report';
+import { groupReportWithStaff } from './report';
 import type { GroupMember, GroupOption, GroupReport } from './types';
 
 const LEASE_MS = 5 * 60_000;
@@ -44,7 +44,7 @@ export async function readGroups(
   const groups: { uuid: string; name: string; clients: Omit<GroupMember, 'time'>[] }[] = JSON.parse(
     state?.groups_json ?? '[]',
   );
-  const times = await groupReport(env.DB, {
+  const { times, staff } = await groupReportWithStaff(env.DB, {
     ...range,
     tenantId: state?.tenant_id ?? '',
     clientUuids: groups.flatMap((group) => group.clients.map((client) => client.uuid)),
@@ -62,6 +62,7 @@ export async function readGroups(
   return {
     ...range,
     enabled,
+    staff,
     connectionRevision: state?.connection_revision ?? null,
     revision: state?.revision ?? 0,
     syncedAt: state?.synced_at ?? null,
