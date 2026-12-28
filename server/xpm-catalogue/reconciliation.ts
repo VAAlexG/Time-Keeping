@@ -1,11 +1,17 @@
 import { sha256 } from '../xero/crypto';
 import { requireUuid, type XpmActor, XpmProblem } from '../xpm/types';
-import { editableCatalogueRun, saveCatalogueMappings } from './runtime';
+import {
+  commitReportLinks,
+  editableCatalogueRun,
+  reportLinksEnabled,
+  saveCatalogueMappings,
+} from './runtime';
 import { readBulkCreateFingerprint } from './reconciliation-review';
 import type {
   CatalogueEnv,
   CatalogueKind,
   CatalogueReconciliation,
+  LinkClientsInput,
   MappingInput,
   ReconcileCatalogueInput,
   ReconciliationCandidate,
@@ -45,6 +51,7 @@ interface LocalRow {
   clientId: string | null;
   active: number;
   externalId: string;
+  exportCode?: string | null;
   fingerprint: string;
   tenantId: string | null;
   xpmUuid: string | null;
@@ -205,6 +212,11 @@ export async function catalogueReconciliation(
   id: string,
   now = Date.now(),
 ): Promise<CatalogueReconciliation> {
+  return (await analyzeInventory(env, actor, id, now)).plan;
+}
+
+// Keep connection details and local fingerprints on the server.
+async function analyzeInventory(env: CatalogueEnv, actor: XpmActor, id: string, now: number) {
   const run = await editableCatalogueRun(env, actor, id, now);
   const snapshot = await env.DB.batch([
     env.DB.prepare(
@@ -222,7 +234,7 @@ export async function catalogueReconciliation(
     ).bind(run.id, MAX_STAGED_ITEMS + 1),
     env.DB.prepare(
       `SELECT 'client' AS kind,c.id,c.name,c.client_code AS code,NULL AS clientId,c.active,
-      c.external_id AS externalId,
+      c.external_id AS externalId,c.export_code AS exportCode,
       json_array(c.id,c.external_id,c.source,c.name,c.client_code,c.export_code,c.active) AS fingerprint,
       l.tenant_id AS tenantId,l.client_uuid AS xpmUuid,NULL AS parentUuid
       FROM clients c LEFT JOIN xpm_catalogue_client_links l ON l.client_id=c.id
@@ -530,6 +542,25 @@ export async function catalogueReconciliation(
           'More than one staged record would claim this existing record. Review them separately.';
         item.match = null;
       }
+  // Reporting links immediately establish durable identities. Existing mappings,
+  // stale create decisions and mismatched export codes stay in the ordinary review.
+  for (const item of items) {
+    if (item.kind !== 'client' || item.category !== 'suggested' || item.decision || !item.match)
+      continue;
+    const local = indexes.client.byId.get(item.match.id);
+    if (
+      !local ||
+      local.active !== 1 ||
+      local.tenantId !== null ||
+      local.xpmUuid !== null ||
+      normalized(local.name) !== normalized(item.data.name)
+    )
+      continue;
+    const remoteExport = normalized(item.data.exportCode),
+      localExport = normalized(local.exportCode);
+    if (remoteExport && localExport && remoteExport !== localExport) continue;
+    item.reportLinkEligible = true;
+  }
   const counts = { client: emptyCounts(), job: emptyCounts() };
   for (const item of items) counts[item.kind][item.category]++;
   const planHash = await sha256(
@@ -546,7 +577,7 @@ export async function catalogueReconciliation(
       items,
     }),
   );
-  return {
+  const plan: CatalogueReconciliation = {
     runId: run.id,
     reviewRevision: run.review_revision,
     localRevision: context.localRevision,
@@ -558,21 +589,19 @@ export async function catalogueReconciliation(
     unmappedLocalClients: clients.filter((row) => !reserved.client.has(row.id)).length,
     unmappedLocalJobs: jobs.filter((row) => !reserved.job.has(row.id)).length,
   };
+  return { run, plan, locals: indexes.client.byId };
 }
 
-/** Saves at most 200 explicit approved suggestions. The catalogue itself is still untouched. */
-export async function reconcileCatalogue(
+async function checkedSelection(
   env: CatalogueEnv,
   actor: XpmActor,
   id: string,
-  input: ReconcileCatalogueInput,
-  now = Date.now(),
+  input: LinkClientsInput,
+  now: number,
 ) {
   requireRevision(input.expectedReviewRevision);
   requireRevision(input.expectedLocalRevision);
   if (
-    !['client', 'job'].includes(input.kind) ||
-    !['link', 'create'].includes(input.action) ||
     !/^[a-f0-9]{64}$/.test(input.planHash) ||
     !Array.isArray(input.xpmUuids) ||
     !input.xpmUuids.length ||
@@ -586,7 +615,7 @@ export async function reconcileCatalogue(
   const ids = input.xpmUuids.map(requireUuid);
   if (new Set(ids).size !== ids.length)
     problem('CATALOGUE_INPUT', 'A reconciliation record was selected twice.', 400);
-  const plan = await catalogueReconciliation(env, actor, id, now);
+  const { run, plan, locals } = await analyzeInventory(env, actor, id, now);
   if (
     plan.planHash !== input.planHash ||
     plan.reviewRevision !== input.expectedReviewRevision ||
@@ -597,6 +626,55 @@ export async function reconcileCatalogue(
       'The reconciliation changed. Refresh it before approving records.',
     );
   const rows = new Map(plan.items.map((item) => [`${item.kind}:${item.xpmUuid}`, item]));
+  return { ids, run, plan, locals, rows };
+}
+
+/** Establish existing client identities without creating or publishing a catalogue. */
+export async function linkClientsForReports(
+  env: CatalogueEnv,
+  actor: XpmActor,
+  url: string,
+  id: string,
+  input: LinkClientsInput,
+  now = Date.now(),
+) {
+  if (!reportLinksEnabled(env, url))
+    problem('CATALOGUE_LINKS_DISABLED', 'Direct client linking is unavailable here.', 403);
+  const { ids, run, plan, rows, locals } = await checkedSelection(env, actor, id, input, now);
+  const links = ids.map((uuid) => {
+    const item = rows.get(`client:${uuid}`);
+    const local = item?.match && locals.get(item.match.id);
+    if (!item?.reportLinkEligible || item.category !== 'suggested' || item.decision || !local)
+      problem(
+        'CATALOGUE_RECONCILIATION_CHANGED',
+        'Choose only fresh, exact matches to active clients. Review other clients separately.',
+      );
+    return { uuid, localId: local.id, fingerprint: local.fingerprint };
+  });
+  const updated = await commitReportLinks(
+    env,
+    actor,
+    url,
+    run,
+    plan.localRevision,
+    plan.planHash,
+    links,
+    now,
+  );
+  return { run: updated, savedCount: links.length };
+}
+
+/** Saves at most 200 explicit approved suggestions. The catalogue itself is still untouched. */
+export async function reconcileCatalogue(
+  env: CatalogueEnv,
+  actor: XpmActor,
+  id: string,
+  input: ReconcileCatalogueInput,
+  now = Date.now(),
+) {
+  if (!['client', 'job'].includes(input.kind) || !['link', 'create'].includes(input.action))
+    problem('CATALOGUE_INPUT', 'Choose a valid reconciliation action.', 400);
+  const { ids, plan, rows } = await checkedSelection(env, actor, id, input, now);
   const createParents = new Map<string, string | null>();
   const mappings: MappingInput[] = ids.map((uuid) => {
     const item = rows.get(`${input.kind}:${uuid}`);

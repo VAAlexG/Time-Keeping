@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { xpmReadScopes } from './xpm-read-contracts';
 
 export const xpmRuntimeScopes = [
   'openid',
@@ -10,48 +11,74 @@ export const xpmRuntimeScopes = [
   'practicemanager.staff.read',
   'practicemanager.time',
 ] as const;
+function exactRuntimeScopes(scopes: string[], readOnly: boolean) {
+  return (
+    JSON.stringify([...scopes].sort()) ===
+    JSON.stringify([...(readOnly ? xpmReadScopes : xpmRuntimeScopes)].sort())
+  );
+}
+function validReadGrant(scopes: string[]) {
+  return (
+    scopes.every((scope) => (xpmReadScopes as readonly string[]).includes(scope)) &&
+    ['offline_access', 'practicemanager.client.read', 'practicemanager.job.read'].every((scope) =>
+      scopes.includes(scope),
+    )
+  );
+}
 const uuid = z.string().uuid();
 const integer = z.number().int().nonnegative();
-export const runtimeStatusSchema = z.object({
-  enabled: z.boolean(),
-  configured: z.boolean(),
-  resetConsentAvailable: z.boolean().optional(),
-  readOnly: z.literal(false),
-  automaticWrites: z.literal(false),
-  purpose: z.literal('catalogue-and-reviewed-time'),
-  allowedScopes: z.array(z.enum(xpmRuntimeScopes)),
-  connection: z
-    .object({
-      connected: z.boolean(),
-      reconnectRequired: z.boolean(),
-      tenantId: uuid.nullable(),
-      tenantName: z.string().nullable(),
-      connectionId: uuid.nullable(),
-      tenantType: z.literal('PRACTICEMANAGER').nullable(),
-      revision: integer,
-      grantedScopes: z.array(z.enum(xpmRuntimeScopes)),
-      throttleUntil: integer,
-    })
-    .nullable(),
-  pending: z
-    .array(
-      z.object({
-        pendingId: uuid,
-        expiresAt: integer,
-        choices: z
-          .array(
-            z.object({
-              connectionId: uuid,
-              tenantId: uuid,
-              tenantName: z.string().nullable(),
-              tenantType: z.literal('PRACTICEMANAGER'),
-            }),
-          )
-          .max(1000),
-      }),
-    )
-    .max(10),
-});
+export const runtimeStatusSchema = z
+  .object({
+    enabled: z.boolean(),
+    configured: z.boolean(),
+    resetConsentAvailable: z.boolean().optional(),
+    readOnly: z.boolean(),
+    automaticWrites: z.literal(false),
+    purpose: z.enum(['catalogue-only', 'catalogue-and-reviewed-time']),
+    allowedScopes: z.array(z.enum(xpmRuntimeScopes)),
+    connection: z
+      .object({
+        connected: z.boolean(),
+        reconnectRequired: z.boolean(),
+        tenantId: uuid.nullable(),
+        tenantName: z.string().nullable(),
+        connectionId: uuid.nullable(),
+        tenantType: z.literal('PRACTICEMANAGER').nullable(),
+        revision: integer,
+        grantedScopes: z.array(z.enum(xpmRuntimeScopes)),
+        throttleUntil: integer,
+      })
+      .nullable(),
+    pending: z
+      .array(
+        z.object({
+          pendingId: uuid,
+          expiresAt: integer,
+          choices: z
+            .array(
+              z.object({
+                connectionId: uuid,
+                tenantId: uuid,
+                tenantName: z.string().nullable(),
+                tenantType: z.literal('PRACTICEMANAGER'),
+              }),
+            )
+            .max(1000),
+        }),
+      )
+      .max(10),
+  })
+  .refine(
+    (data) =>
+      data.readOnly === (data.purpose === 'catalogue-only') &&
+      exactRuntimeScopes(data.allowedScopes, data.readOnly) &&
+      (!data.readOnly ||
+        (!data.resetConsentAvailable &&
+          (!data.connection?.connected ||
+            data.connection.reconnectRequired ||
+            validReadGrant(data.connection.grantedScopes)))),
+    { message: 'The connection settings do not match the requested permissions.' },
+  );
 export type XpmRuntimeStatus = z.infer<typeof runtimeStatusSchema>;
 
 export class XpmApiError extends Error {
@@ -122,7 +149,11 @@ export async function xpmRequest<T>(
   return value as T;
 }
 
-export function verifiedRuntimeAuthorisationUrl(value: string, origin: string): string {
+export function verifiedRuntimeAuthorisationUrl(
+  value: string,
+  origin: string,
+  readOnly = false,
+): string {
   try {
     const url = new URL(value);
     const fields = ['response_type', 'client_id', 'redirect_uri', 'scope', 'state'];
@@ -149,8 +180,7 @@ export function verifiedRuntimeAuthorisationUrl(value: string, origin: string): 
       redirect.username ||
       redirect.password ||
       url.searchParams.get('state')!.length > 200 ||
-      JSON.stringify(url.searchParams.get('scope')!.split(/\s+/).filter(Boolean).sort()) !==
-        JSON.stringify([...xpmRuntimeScopes].sort())
+      !exactRuntimeScopes(url.searchParams.get('scope')!.split(/\s+/).filter(Boolean), readOnly)
     )
       throw new Error('grant');
     return url.href;

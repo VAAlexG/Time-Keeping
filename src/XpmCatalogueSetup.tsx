@@ -7,6 +7,7 @@ import type {
 import { xpmRequest, type XpmRuntimeStatus } from './xpm-runtime-api';
 import {
   catalogueReviewSchema,
+  eligibleReportClient,
   filterReconciliation,
   mappingCandidates,
   parentDecision,
@@ -16,6 +17,7 @@ import {
   type CatalogueReview as Run,
   type ReconciliationFilter,
 } from './xpm-catalogue-reconciliation';
+import './xpm-catalogue-links.css';
 
 interface CatalogueStatus {
   enabled: boolean;
@@ -25,6 +27,7 @@ interface CatalogueStatus {
   localRevision: number;
   connectionRevision: number | null;
   runningLegacySyncs: number;
+  canLinkClients?: boolean;
   recentRuns: Run[];
 }
 interface LocalItem {
@@ -152,6 +155,145 @@ export function CatalogueReconciliationSummary({
         retained.
       </p>
     </div>
+  );
+}
+
+export function ClientReportLinks({
+  plan,
+  disabled,
+  onLink,
+}: {
+  plan: CatalogueReconciliation;
+  disabled: boolean;
+  onLink: (clientUuids: string[]) => void;
+}) {
+  const [excluded, setExcluded] = useState<Set<string>>(() => new Set());
+  const [page, setPage] = useState(0);
+  const eligible = plan.items.filter(eligibleReportClient);
+  const selected = eligible.filter((row) => !excluded.has(row.xpmUuid));
+  const start = page * pageSize;
+  return (
+    <section className="xpm-read-practice" aria-label="Link clients for reports">
+      <strong>Link clients for reports</strong>
+      <span>
+        Use existing Timekeeper hours in group reports without switching the catalogue. Jobs, time
+        entries and Xero stay unchanged.
+      </span>
+      {eligible.length ? (
+        <details className="xpm-link-preview">
+          <summary>
+            Preview {eligible.length} exact client {eligible.length === 1 ? 'match' : 'matches'}
+          </summary>
+          <p>
+            Only active, unique matches are included. Untick any pair you want to leave for review.
+            No clients will be created.
+          </p>
+          <div className="xpm-read-toolbar xpm-link-selection">
+            <strong>{selected.length} selected</strong>
+            <button
+              type="button"
+              className="link-button"
+              disabled={disabled}
+              onClick={() =>
+                setExcluded(
+                  selected.length ? new Set(eligible.map((row) => row.xpmUuid)) : new Set(),
+                )
+              }
+            >
+              {selected.length ? 'Clear all selections' : 'Select all matches'}
+            </button>
+          </div>
+          <div
+            key={page}
+            className="xpm-report-list"
+            role="region"
+            aria-label="Client pairs"
+            tabIndex={0}
+          >
+            <table className="xpm-reconciliation-table">
+              <thead>
+                <tr>
+                  <th scope="col">Practice Manager client</th>
+                  <th scope="col">Timekeeper client</th>
+                  <th scope="col">Link</th>
+                </tr>
+              </thead>
+              <tbody>
+                {eligible.slice(start, start + pageSize).map((row) => (
+                  <tr key={row.xpmUuid}>
+                    <td>
+                      {row.data.name}
+                      <small>{row.data.clientCode || row.xpmUuid.slice(0, 8)}</small>
+                    </td>
+                    <td>
+                      {row.match.name}
+                      <small>{row.match.code || row.match.id.slice(0, 8)}</small>
+                    </td>
+                    <td>
+                      <input
+                        type="checkbox"
+                        aria-label={`Link ${row.data.name} to ${row.match.name}`}
+                        checked={!excluded.has(row.xpmUuid)}
+                        disabled={disabled}
+                        onChange={(event) => {
+                          const next = new Set(excluded);
+                          if (event.target.checked) next.delete(row.xpmUuid);
+                          else next.add(row.xpmUuid);
+                          setExcluded(next);
+                        }}
+                      />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {eligible.length > pageSize && (
+            <div className="xpm-read-toolbar xpm-catalogue-pagination">
+              <span>
+                {start + 1}–{Math.min(start + pageSize, eligible.length)} of {eligible.length}{' '}
+                matches
+              </span>
+              <div>
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={disabled || !page}
+                  onClick={() => setPage(page - 1)}
+                >
+                  Previous matches
+                </button>
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={disabled || start + pageSize >= eligible.length}
+                  onClick={() => setPage(page + 1)}
+                >
+                  Next matches
+                </button>
+              </div>
+            </div>
+          )}
+          <p aria-live="polite">
+            <strong>
+              {selected.length} of {eligible.length} selected across all pages.
+            </strong>{' '}
+            Confirmation establishes these links immediately for reports and future reviews. They
+            cannot be reassigned here.
+          </p>
+          <button
+            type="button"
+            className="button primary"
+            disabled={disabled || !selected.length}
+            onClick={() => onLink(selected.map((row) => row.xpmUuid))}
+          >
+            Confirm {selected.length} client {selected.length === 1 ? 'link' : 'links'} for reports
+          </button>
+        </details>
+      ) : (
+        <span>No further exact matches are available. Existing links remain in place.</span>
+      )}
+    </section>
   );
 }
 
@@ -352,6 +494,34 @@ export default function XpmCatalogueSetup({
     setPageIndex(0);
     setSelected(null);
   }
+  function linkForReports(clientUuids: string[]) {
+    if (!plan || !run || !canLinkClients || !canSave || !clientUuids.length) return;
+    const revision = viewRevision.current;
+    const context = latestContext.current;
+    void act(async () => {
+      setSelected(null);
+      setPreview(null);
+      setConfirmation('');
+      const result = await saveReconciliationGroup({
+        initialPlan: plan,
+        kind: 'client',
+        action: 'link-clients',
+        reportClientUuids: clientUuids,
+        csrf,
+        isCurrent: () =>
+          mounted.current && revision === viewRevision.current && context === latestContext.current,
+        onProgress: (saved, total) =>
+          setProgress(`Linking ${saved} of ${total} clients for reports.`),
+      });
+      setPlan(result.plan);
+      if (result.run) setRun(result.run);
+      selectGroup('client', 'reviewed');
+      await refresh();
+      setNotice(
+        `Linked ${result.savedCount} ${result.savedCount === 1 ? 'client' : 'clients'} for reports. Open Client groups and choose Time report to see recorded hours.`,
+      );
+    });
+  }
   function approveGroup(action: 'link' | 'create') {
     if (!plan || !run) return;
     const count = plan.counts[kind][action === 'link' ? 'suggested' : 'new'];
@@ -424,6 +594,12 @@ export default function XpmCatalogueSetup({
       item.connectionRevision === connection?.revision &&
       item.baseGeneration === status.generation,
   );
+  const canLinkClients =
+    status?.source === 'legacy' &&
+    status.canLinkClients === true &&
+    run?.state === 'staged' &&
+    latestSaved?.id === run.id &&
+    status.connectionRevision === run.connectionRevision;
   const selectedParent = selected && plan ? parentDecision(plan, selected) : null;
   const canMapSelected = Boolean(
     canSave &&
@@ -455,16 +631,17 @@ export default function XpmCatalogueSetup({
         </button>
       </div>
       <p className="muted">
-        Continue a saved review or fetch a new catalogue, reconcile clients and jobs, then preview
-        the switch. Existing time entries, record IDs and billable defaults are preserved.
+        {status?.source === 'legacy' && status.canLinkClients === true
+          ? 'Open a saved review or fetch a new catalogue to link clients for reports. You can leave job review and the catalogue switch for later.'
+          : 'Continue a saved review or fetch a new catalogue, reconcile clients and jobs, then preview the switch. Existing time entries, record IDs and billable defaults are preserved.'}
       </p>
       {problem && (
         <div className="message error" role="alert">
           {problem}
           {run && (
             <p>
-              Some decisions may already be saved. Refresh this same review to see what remains and
-              continue.
+              Some decisions or client links may already be saved. Refresh this same review before
+              continuing.
             </p>
           )}
         </div>
@@ -576,6 +753,14 @@ export default function XpmCatalogueSetup({
           )}
           {plan && (
             <>
+              {canLinkClients && (
+                <ClientReportLinks
+                  key={plan.planHash}
+                  plan={plan}
+                  disabled={busy || !canSave || !!status?.runningLegacySyncs}
+                  onLink={linkForReports}
+                />
+              )}
               <CatalogueReconciliationSummary
                 plan={plan}
                 kind={kind}

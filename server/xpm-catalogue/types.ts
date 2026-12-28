@@ -7,6 +7,8 @@ export interface CatalogueAuth {
   readonly scopes: readonly string[];
   /** Explicit server-side runtime grant; the default retains the narrow read-proof policy. */
   readonly scopeProfile?: 'read' | 'runtime';
+  /** Set by the runtime credential verifier only. */
+  readonly catalogueOnly?: boolean;
 }
 
 export interface CatalogueLimits {

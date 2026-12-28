@@ -1,6 +1,7 @@
 export interface XpmTimeEnv {
   DB: D1Database;
   XPM_TIME_ENABLED?: string;
+  XPM_CATALOGUE_ONLY?: string;
 }
 
 export interface TimeActor {
@@ -130,8 +131,14 @@ export function requireAdmin(actor: TimeActor): void {
   uuid(actor.id);
   text(actor.email, 320);
 }
+export function timeEnabled(env: XpmTimeEnv) {
+  return (
+    env.XPM_TIME_ENABLED === 'true' &&
+    (env.XPM_CATALOGUE_ONLY === undefined || env.XPM_CATALOGUE_ONLY === 'false')
+  );
+}
 export function requireEnabled(env: XpmTimeEnv): void {
-  if (env.XPM_TIME_ENABLED !== 'true')
+  if (!timeEnabled(env))
     throw new XpmTimeProblem('DISABLED', 'Practice Manager time delivery is disabled.', 503);
 }
 

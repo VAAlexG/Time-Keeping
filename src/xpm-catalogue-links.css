@@ -1,0 +1,54 @@
+.xpm-link-preview {
+  min-width: 0;
+}
+.xpm-link-preview summary {
+  cursor: pointer;
+  color: var(--growth);
+  font-weight: 600;
+  padding-block: 8px;
+}
+.xpm-link-preview p,
+.xpm-link-selection {
+  font-size: 0.87rem;
+  margin: 12px 0;
+  line-height: 1.5;
+}
+.xpm-report-list {
+  max-height: min(46vh, 420px);
+  overflow: auto;
+  background: #fff;
+  border: 1px solid var(--line);
+}
+.xpm-report-list table {
+  border-collapse: collapse;
+  table-layout: fixed;
+  width: 100%;
+  min-width: 400px;
+  font-size: 0.85rem;
+}
+.xpm-report-list th,
+.xpm-report-list td {
+  padding: 10px 14px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+.xpm-report-list th {
+  position: sticky;
+  top: 0;
+  background: var(--sand);
+}
+.xpm-report-list th:last-child,
+.xpm-report-list td:last-child {
+  width: 65px;
+  min-width: 0;
+  text-align: center;
+}
+.xpm-report-list input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--growth);
+}
+.xpm-link-preview summary:focus-visible,
+.xpm-report-list:focus-visible {
+  outline: 2px solid var(--deep-gold);
+}

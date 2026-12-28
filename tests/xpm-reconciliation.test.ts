@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import type { User } from '../server/types';
 import {
   catalogueReconciliation,
+  linkClientsForReports,
   reconcileCatalogue,
 } from '../server/xpm-catalogue/reconciliation';
 import {
@@ -20,6 +21,7 @@ import type {
   MappingInput,
   ReconcileCatalogueInput,
 } from '../server/xpm-catalogue/runtime-types';
+import { groupReportWithStaff } from '../server/xpm-groups/report';
 import { catalogueSource } from '../server/xpm-catalogue/source';
 import { parseReconciliation } from '../src/xpm-catalogue-reconciliation';
 import { xpmCatalogueRoutes } from '../worker/xpm-catalogue-routes';
@@ -48,6 +50,7 @@ interface ClientFixture {
   id?: string;
   name?: string;
   code?: string | null;
+  exportCode?: string | null;
 }
 interface JobFixture extends ClientFixture {
   parent?: string;
@@ -63,7 +66,7 @@ async function stage(clients: ClientFixture[] = [{}], jobs: JobFixture[] = []) {
         clientUuid: client.id ?? uuid(3, i + 1),
         name: client.name ?? 'Northstar Account',
         clientCode: client.code ?? null,
-        exportCode: null,
+        exportCode: client.exportCode ?? null,
         isArchived: false,
         isDeleted: false,
       },
@@ -590,6 +593,240 @@ describe('reconciliation races and creation provenance', () => {
   });
 });
 
+const live = 'https://versatiletimekeeping.com.au';
+const liveBindings = (overrides: Partial<CatalogueEnv> = {}) => ({
+  ...bindings({
+    XPM_REDIRECT_URI: live + '/api/xpm/oauth/callback',
+    XPM_TIME_ENABLED: 'false',
+    XERO_ENABLED: 'false',
+  }),
+  XPM_CATALOGUE_ONLY: 'true',
+  ...overrides,
+});
+function linkBody(plan: CatalogueReconciliation, xpmUuids = [CLIENT]) {
+  return {
+    planHash: plan.planHash,
+    expectedReviewRevision: plan.reviewRevision,
+    expectedLocalRevision: plan.localRevision,
+    xpmUuids,
+  };
+}
+const link = (plan: CatalogueReconciliation, ids?: string[]) =>
+  linkClientsForReports(liveBindings(), actor, live, plan.runId, linkBody(plan, ids), NOW);
+const countLinks = () =>
+  env.DB.prepare('SELECT COUNT(*) AS n FROM xpm_catalogue_client_links').first('n');
+
+describe('durable client report links without catalogue promotion', () => {
+  it('links 201 exact suggestions in two revision-checked batches without changing local clients, jobs or recorded time', async () => {
+    const clients = Array.from({ length: 201 }, (_, i) => ({
+      id: uuid(3, i + 1),
+      name: `Account ${i}`,
+    }));
+    const rows = clients.map((c, i) => ({
+      id: uuid(5, i + 1),
+      name: '  ' + c.name.toUpperCase() + '  ',
+    }));
+    await env.DB.prepare(
+      `INSERT INTO clients(id,external_id,source,name,active,created_at,updated_at,synced_at)
+      SELECT value->>'$.id','fixture:'||(value->>'$.id'),'csv',value->>'$.name',1,1,1,1 FROM json_each(?)`,
+    )
+      .bind(JSON.stringify(rows))
+      .run();
+    await localJob();
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO projects(id,name,name_key,created_at) VALUES('historical','Historical','historical',1)",
+      ),
+      env.DB.prepare(
+        `INSERT INTO time_entries(id,project_id,client_id,job_id,start_at,end_at,work_type,billable,
+         created_at,updated_at,segment_root_id,original_start_at,original_end_at)
+         VALUES('e','historical',?1,?2,?3,?4,'client',1,1,1,'e',?3,?4)`,
+      ).bind(LOCAL_CLIENT, LOCAL_JOB, NOW, NOW + 1500000),
+    ]);
+    const run = await stage(clients, [{}]);
+    const frozen = async () =>
+      Promise.all(
+        [
+          'clients',
+          'jobs',
+          'time_entries',
+          'xpm_time_control',
+          'xpm_catalogue_items',
+          'xpm_connection',
+        ].map(
+          async (table) =>
+            (await env.DB.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).results,
+        ),
+      );
+    const before = await frozen();
+    const plan = await analyze(run);
+    expect(plan.items.filter((item) => item.reportLinkEligible)).toHaveLength(201);
+    await expect(
+      link(
+        plan,
+        clients.map((c) => c.id),
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+    const first = await link(
+      plan,
+      clients.slice(0, 200).map((c) => c.id),
+    );
+    expect(first).toMatchObject({
+      savedCount: 200,
+      run: { state: 'staged', resolvedCount: 200, reviewRevision: 1 },
+    });
+    const next = await analyze(run);
+    expect(next.localRevision).toBe(plan.localRevision + 1);
+    expect(next.items[0]).toMatchObject({
+      category: 'existing',
+      decision: { action: 'existing', localId: LOCAL_CLIENT },
+    });
+    await expect(link(plan, [clients[200].id])).rejects.toMatchObject({ status: 409 });
+    await expect(link(next, [CLIENT])).rejects.toMatchObject({ status: 409 });
+    await link(next, [clients[200].id]);
+    expect(await countLinks()).toBe(201);
+    expect(await catalogueSource(env.DB)).toMatchObject({
+      source: 'legacy',
+      generation: 0,
+      active_run_id: null,
+      local_revision: plan.localRevision + 2,
+    });
+    expect(await frozen()).toEqual(before);
+    const report = await groupReportWithStaff(env.DB, {
+      tenantId: TENANT,
+      clientUuids: [CLIENT],
+      from: '2026-12-16',
+      to: '2026-12-16',
+    });
+    expect(report.times.get(CLIENT)).toMatchObject({ localId: LOCAL_CLIENT, billableMs: 1500000 });
+    expect(report.staff).toHaveLength(1);
+    expect(
+      await env.DB.prepare(
+        "SELECT count(*) AS n FROM xpm_catalogue_events WHERE action='clients_linked_for_reports' AND actor_id=? AND run_id=?",
+      )
+        .bind(actor.id, run)
+        .first('n'),
+    ).toBe(2);
+    expect(
+      await env.DB.prepare('SELECT count(*) AS n FROM xpm_catalogue_job_links').first('n'),
+    ).toBe(0);
+    expect((await analyze(run)).items.find((item) => item.kind === 'job')?.decision).toBeNull();
+    await expect(
+      manual(run, [{ kind: 'client', xpmUuid: CLIENT, action: 'create' }]),
+    ).rejects.toMatchObject({ code: 'CATALOGUE_MAPPING_LOCKED' });
+  }, 45_000);
+
+  it('refuses guessed, manually reviewed, stale create, unrecognised and conflicting rows as one unit', async () => {
+    await localClient();
+    await localClient(LOCAL_CLIENT_B, 'Second');
+    await env.DB.prepare("UPDATE clients SET export_code='local' WHERE id=?")
+      .bind(LOCAL_CLIENT_B)
+      .run();
+    const run = await stage(
+      [{}, { name: 'Second', exportCode: 'different' }, { name: 'Unrelated venture' }],
+      [{}],
+    );
+    const plan = await analyze(run);
+    expect(plan.items[1].category).toBe('suggested');
+    expect(plan.items[1].reportLinkEligible).not.toBe(true);
+    for (const id of [CLIENT_B, uuid(3, 3), JOB, uuid(8)]) {
+      await expect(link(plan, [CLIENT, id])).rejects.toMatchObject({ status: 409 });
+    }
+    await expect(link(plan, [CLIENT, CLIENT])).rejects.toMatchObject({ status: 400 });
+    await approve(plan, 'client', 'create', [uuid(3, 3)]);
+    await localClient(uuid(5, 3), 'Unrelated venture');
+    await expect(link(await analyze(run), [uuid(3, 3)])).rejects.toMatchObject({ status: 409 });
+    await approve(await analyze(run), 'client', 'link', [CLIENT]);
+    await expect(link(await analyze(run))).rejects.toMatchObject({ status: 409 });
+    expect(await countLinks()).toBe(0);
+  });
+
+  it('rejects superseded snapshots and invalidates other open previews without publishing a source switch', async () => {
+    await localClient();
+    const old = await stage();
+    const previous = await analyze(old);
+    const run = await stage();
+    await expect(link(previous)).rejects.toMatchObject({ status: 409 });
+    await approve(previous, 'client', 'link');
+    await previewCatalogue(bindings(), actor, old, { expectedReviewRevision: 1 }, NOW);
+    expect((await catalogueRun(bindings(), actor, old)).state).toBe('reviewed');
+    await link(await analyze(run));
+    expect(await catalogueRun(bindings(), actor, old)).toMatchObject({
+      state: 'staged',
+      preview: null,
+      reviewRevision: 2,
+    });
+    const next = await stage();
+    const existing = await analyze(next);
+    expect(existing.items[0].reportLinkEligible).not.toBe(true);
+    await expect(link(existing)).rejects.toMatchObject({ status: 409 });
+  });
+
+  it.each([
+    'local',
+    'review',
+    'connection',
+    'digest',
+    'source',
+    'running sync',
+    'delivery',
+    'audit',
+  ])('rolls back or refuses the entire write on a concurrent %s change', async (change) => {
+    await localClient();
+    await localClient(LOCAL_CLIENT_B, 'Second');
+    const run = await stage([{}, { name: 'Second' }]);
+    const plan = await analyze(run);
+    let batches = 0;
+    const db = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === 'batch')
+          return async (statements: D1PreparedStatement[]) => {
+            if (++batches === 2) {
+              const writes: Record<string, string> = {
+                local: 'UPDATE clients SET active=0',
+                review: 'UPDATE xpm_catalogue_runs SET review_revision=10',
+                connection: 'UPDATE xpm_connection SET connection_revision=9',
+                digest: "UPDATE xpm_catalogue_runs SET snapshot_sha256='changed'",
+                source: `UPDATE xpm_catalogue_control SET source='xpm',tenant_id='${TENANT}'`,
+                'running sync': `UPDATE xpm_catalogue_control SET collection_lease_until=${NOW + 1}`,
+                delivery: 'UPDATE xpm_time_control SET paused=0',
+                audit:
+                  "CREATE TRIGGER client_links_fail BEFORE INSERT ON xpm_catalogue_events BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+              };
+              await env.DB.exec(writes[change]);
+            }
+            return env.DB.batch(statements);
+          };
+        const value = Reflect.get(target, property);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    try {
+      await expect(
+        linkClientsForReports(
+          liveBindings({ DB: db }),
+          actor,
+          live,
+          run,
+          linkBody(plan, [CLIENT, CLIENT_B]),
+          NOW,
+        ),
+      ).rejects.toMatchObject({ code: 'CATALOGUE_CONFLICT' });
+      expect(batches).toBe(2);
+      expect(await countLinks()).toBe(0);
+      expect(
+        await env.DB.prepare('SELECT COUNT(*) AS n FROM xpm_catalogue_decisions').first('n'),
+      ).toBe(0);
+      expect(
+        await env.DB.prepare('SELECT COUNT(*) AS n FROM xpm_catalogue_events').first('n'),
+      ).toBe(0);
+    } finally {
+      if (change === 'audit') await env.DB.exec('DROP TRIGGER IF EXISTS client_links_fail;');
+      if (change === 'delivery') await env.DB.exec('UPDATE xpm_time_control SET paused=1;');
+    }
+  });
+});
+
 describe('bulk reconciliation HTTP boundary', () => {
   function app(role = 'admin') {
     const root = new Hono<{ Bindings: CatalogueEnv; Variables: { actor: User } }>();
@@ -605,6 +842,61 @@ describe('bulk reconciliation HTTP boundary', () => {
     Cookie: 'timekeeper.csrf=synthetic',
     'x-csrf-token': 'synthetic',
   };
+  it('offers immediate links only on the protected live app with matching grant, admin and CSRF', async () => {
+    await localClient();
+    const guid = '00000001-0000-9000-8000-000000000001';
+    const id = await stage([{ id: guid }]);
+    const plan = await analyze(id);
+    const data = linkBody(plan, [guid]);
+    const path = '/api/xpm-catalogue/runs/' + id + '/link-clients';
+    const request = { method: 'POST', headers, body: JSON.stringify(data) };
+    const endpoint = live + path;
+    const available = async (origin: string, cfg: CatalogueEnv) => {
+      const res = await app().request(origin + '/api/xpm-catalogue/status', {}, cfg);
+      return ((await res.json()) as { canLinkClients: boolean }).canLinkClients;
+    };
+    for (const [origin, cfg] of [
+      [live + '.example.test', liveBindings()],
+      ['https://xpm-read-test.versatiletimekeeping.com.au', liveBindings()],
+      [live, liveBindings({ XPM_REDIRECT_URI: live + '/other' })],
+      [live, liveBindings({ XPM_PILOT_TEAM: '[]' })],
+      [live, liveBindings({ XPM_CATALOGUE_ENABLED: 'false' })],
+      [live, liveBindings({ XPM_ENABLED: 'false' })],
+      [live, liveBindings({ XERO_ENABLED: 'true' })],
+      [live, liveBindings({ XPM_TIME_ENABLED: 'true' })],
+      [live, liveBindings({ XPM_TIME_ENABLED: undefined })],
+    ] as const) {
+      expect(await available(origin, cfg)).toBe(false);
+      expect((await app().request(origin + path, request, cfg)).status).toBe(403);
+    }
+    expect(await available(live, liveBindings())).toBe(true);
+    expect((await app('employee').request(endpoint, request, liveBindings())).status).toBe(403);
+    expect(
+      (await app().request(endpoint, { ...request, headers: {} }, liveBindings())).status,
+    ).toBe(403);
+    for (const extra of [
+      { kind: 'client' },
+      { localId: LOCAL_CLIENT },
+      { action: 'create' },
+      { xpmUuids: [guid.slice(1)] },
+    ]) {
+      expect(
+        (
+          await app().request(
+            endpoint,
+            { ...request, body: JSON.stringify({ ...data, ...extra }) },
+            liveBindings(),
+          )
+        ).status,
+      ).toBe(400);
+    }
+    expect(await countLinks()).toBe(0);
+    const response = await app().request(endpoint, request, liveBindings());
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await response.json()).toMatchObject({ savedCount: 1, run: { id, reviewRevision: 1 } });
+    expect(await countLinks()).toBe(1);
+  });
+
   it('resumes and saves staged XPM GUIDs without requiring RFC version or variant bits', async () => {
     const client = '00000001-0000-9000-8000-000000000001';
     const job = '00000002-0000-4000-7000-000000000001';

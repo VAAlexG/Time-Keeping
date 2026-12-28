@@ -5,6 +5,7 @@ import {
   integer,
   requireAdmin,
   requireEnabled,
+  timeEnabled,
   text,
   uuid,
   validateAuth,
@@ -789,7 +790,7 @@ export async function cancelUnsent(
 
 export async function timeStatus(env: XpmTimeEnv, actor: TimeActor) {
   requireAdmin(actor);
-  if (env.XPM_TIME_ENABLED !== 'true')
+  if (!timeEnabled(env))
     return {
       enabled: false,
       target: null,

@@ -1,4 +1,9 @@
-import { XpmReadProblem } from '../xpm-read/types';
+import {
+  XpmReadProblem,
+  XPM_READ_SCOPES,
+  REQUIRED_SCOPES as REQUIRED_READ_SCOPES,
+  verifiedScopes as verifiedReadScopes,
+} from '../xpm-read/types';
 
 export { record, requireAdmin, requireUuid, XpmReadProblem as XpmProblem } from '../xpm-read/types';
 export type {
@@ -15,6 +20,7 @@ export interface XpmEnv {
   XPM_PILOT_TEAM?: string;
   XPM_CONSENT_RESET_ENABLED?: string;
   XPM_CATALOGUE_ENABLED?: string;
+  XPM_CATALOGUE_ONLY?: string;
   XPM_TIME_ENABLED?: string;
   XPM_READ_ENABLED?: string;
   XERO_ENABLED?: string;
@@ -43,12 +49,28 @@ export const REQUIRED_SCOPES = [
   'practicemanager.time',
 ] as const;
 
+export function runtimeScopes(catalogueOnly: boolean) {
+  return catalogueOnly ? XPM_READ_SCOPES : XPM_SCOPES;
+}
+
 export function requireEnabled(env: XpmEnv): void {
+  if (
+    (env.XPM_CATALOGUE_ONLY !== undefined && !['true', 'false'].includes(env.XPM_CATALOGUE_ONLY)) ||
+    (env.XPM_CATALOGUE_ONLY === 'true' && env.XPM_TIME_ENABLED !== 'false')
+  )
+    throw new XpmReadProblem(
+      'CONFIGURATION',
+      'Catalogue-only access requires time delivery to be explicitly disabled.',
+      503,
+    );
   if (env.XPM_ENABLED !== 'true')
     throw new XpmReadProblem('DISABLED', 'The Practice Manager integration is disabled.', 503);
 }
 
-export function verifiedScopes(value: unknown): string[] {
+export function verifiedScopes(value: unknown, catalogueOnly = false): string[] {
+  // Both profiles require offline access and their full practice permissions.
+  // The provider may omit optional identity scopes from the returned grant.
+  if (catalogueOnly) return verifiedReadScopes(value);
   if (typeof value !== 'string' || value.length > 2000)
     throw new XpmReadProblem('SCOPE', 'Xero did not confirm the required runtime grant.', 503);
   const scopes = [...new Set(value.split(/\s+/).filter(Boolean))].sort();
@@ -65,15 +87,17 @@ export function verifiedScopes(value: unknown): string[] {
 }
 
 /** Summarise only known permission categories, never token values or provider text. */
-function scopeSummary(value: unknown): string {
+function scopeSummary(value: unknown, catalogueOnly: boolean): string {
   if (value === undefined) return 'absent';
   if (typeof value !== 'string' || value.length > 2000) return 'malformed';
   const scopes = new Set(value.split(/\s+/).filter(Boolean));
   const requiredLabels = ['offline', 'client', 'job', 'staff', 'time'];
-  const missing = REQUIRED_SCOPES.flatMap((scope, index) =>
-    scopes.has(scope) ? [] : [requiredLabels[index]],
+  const missing = (catalogueOnly ? REQUIRED_READ_SCOPES : REQUIRED_SCOPES).flatMap(
+    (scope, index) => (scopes.has(scope) ? [] : [requiredLabels[index]]),
   );
-  const extra = [...scopes].filter((scope) => !(XPM_SCOPES as readonly string[]).includes(scope));
+  const extra = [...scopes].filter(
+    (scope) => !(runtimeScopes(catalogueOnly) as readonly string[]).includes(scope),
+  );
   const groups = new Set<string>();
   for (const scope of extra) {
     if (scope === 'projects' || scope.startsWith('projects.')) groups.add('projects');
@@ -91,10 +115,10 @@ function scopeSummary(value: unknown): string {
 export class XpmGrantScopeProblem extends XpmReadProblem {
   readonly outcome: string;
 
-  constructor(response: unknown, claim: unknown, mismatch = false) {
+  constructor(response: unknown, claim: unknown, mismatch = false, catalogueOnly = false) {
     super('SCOPE', 'Xero did not confirm the exact approved runtime grant.', 503);
     this.outcome = mismatch
       ? 'scope-identity-mismatch'
-      : `scope-response-${scopeSummary(response)}-claim-${scopeSummary(claim)}`;
+      : `scope-response-${scopeSummary(response, catalogueOnly)}-claim-${scopeSummary(claim, catalogueOnly)}`;
   }
 }

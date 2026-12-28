@@ -219,9 +219,11 @@ function authFrom(input: CatalogueAuth): CatalogueAuth {
       'CATALOGUE_AUTH',
       'A validated server-side XPM read connection is required.',
     );
-  const scopes = (input.scopeProfile === 'runtime' ? verifiedRuntimeScopes : verifiedScopes)(
-    input.scopes.join(' '),
-  );
+  const grant = input.scopes.join(' ');
+  const scopes =
+    input.scopeProfile === 'runtime'
+      ? verifiedRuntimeScopes(grant, input.catalogueOnly)
+      : verifiedScopes(grant);
   return {
     token: input.token,
     tenantId: requireUuid(input.tenantId),

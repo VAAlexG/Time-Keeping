@@ -11,7 +11,11 @@ import {
 } from '../server/xpm/oauth';
 import { XPM_SCOPES, XpmProblem, verifiedScopes, type XpmEnv } from '../server/xpm/types';
 import { runtimeCallbackOutcome } from '../worker/xpm-routes';
-import { verifiedScopes as verifiedReadScopes } from '../server/xpm-read/types';
+import {
+  verifiedScopes as verifiedReadScopes,
+  XPM_READ_SCOPES,
+  REQUIRED_SCOPES as REQUIRED_READ_SCOPES,
+} from '../server/xpm-read/types';
 import { decrypt, sha256 } from '../server/xero/crypto';
 
 const NOW = Date.parse('2026-12-12T00:00:00Z');
@@ -455,6 +459,132 @@ describe('separate runtime Practice Manager consent', () => {
     await connect();
     expect((await connection(runtime()))?.tenant_id).toBe(TENANT);
   });
+});
+
+describe('catalogue-only runtime consent', () => {
+  const readOnly = runtime({
+    XPM_CATALOGUE_ONLY: 'true',
+    XPM_TIME_ENABLED: 'false',
+    XPM_CATALOGUE_ENABLED: 'true',
+  });
+  const readGrant = XPM_READ_SCOPES.join(' ');
+  const minimal = REQUIRED_READ_SCOPES.join(' ');
+  const select = (pendingId: string) => ({ pendingId, tenantId: TENANT, confirmation: TENANT });
+  async function connectRead() {
+    const { authorization, result } = await pending(provider(readGrant), readOnly);
+    expect(authorization.searchParams.get('scope')).toBe(readGrant);
+    expect(authorization.searchParams.get('redirect_uri')).toBe(CALLBACK);
+    expect((await status(readOnly, actor, NOW)).pending).toHaveLength(1);
+    await expect(
+      selectPractice(readOnly, actor, select(result.pendingId), NOW),
+    ).resolves.toMatchObject({ readOnly: true });
+  }
+  it('binds the selected practice to a client and job read grant, separately from the proof and full grant', async () => {
+    const proof = 'SELECT * FROM xpm_read_connection WHERE id=1';
+    const original = await env.DB.prepare(proof).first();
+    await connectRead();
+    const summary = await status(readOnly, actor, NOW);
+    expect(summary).toMatchObject({
+      purpose: 'catalogue-only',
+      allowedScopes: XPM_READ_SCOPES,
+      resetConsentAvailable: false,
+      readOnly: true,
+      connection: { connected: true, reconnectRequired: false },
+    });
+    expect(await accessToken(readOnly, provider(), NOW)).toMatchObject({
+      catalogueOnly: true,
+      scopes: [...XPM_READ_SCOPES].sort(),
+    });
+    expect(await env.DB.prepare(proof).first()).toEqual(original);
+    expect((await status(runtime(), actor, NOW)).connection?.reconnectRequired).toBe(true);
+    await expect(accessToken(runtime(), provider(), NOW)).rejects.toMatchObject({ code: 'SCOPE' });
+    const rotated = await accessToken(readOnly, provider(minimal), NOW + 1800000);
+    expect(rotated.scopes).toEqual([...REQUIRED_READ_SCOPES].sort());
+    expect(rotated.catalogueOnly).toBe(true);
+  });
+  it('accepts only the exact read permissions plus optional identity claims', async () => {
+    expect(verifiedScopes(minimal, true)).toEqual([...REQUIRED_READ_SCOPES].sort());
+    for (const grant of [
+      ...REQUIRED_READ_SCOPES.map((scope) => readGrant.replace(scope, '')),
+      XPM_SCOPES.join(' '),
+      ...[
+        'accounting.contacts.read',
+        'practicemanager.staff.read',
+        'practicemanager.time',
+        'practicemanager.time.read',
+        'practicemanager.read',
+        'projects',
+      ].map((s) => readGrant + ' ' + s),
+    ]) {
+      const fetcher = provider(grant);
+      await expect(pending(fetcher, readOnly)).rejects.toMatchObject({ code: 'SCOPE' });
+      expect(fetcher).toHaveBeenCalledOnce();
+    }
+    expect((await status(readOnly, actor, NOW)).pending).toEqual([]);
+  });
+  it('rejects invalid settings, consent resets and switches between grant types during login', async () => {
+    for (const bad of [
+      { XPM_TIME_ENABLED: 'true' },
+      { XPM_TIME_ENABLED: undefined },
+      { XPM_CATALOGUE_ONLY: 'yes' },
+    ]) {
+      await expect(
+        beginConnection({ ...readOnly, ...bad }, actor, ORIGIN, NOW),
+      ).rejects.toMatchObject({ code: 'CONFIGURATION' });
+    }
+    await expect(
+      beginConnection({ ...readOnly, XPM_CONSENT_RESET_ENABLED: 'true' }, actor, ORIGIN, NOW, true),
+    ).rejects.toMatchObject({ code: 'RESET_DISABLED' });
+    const authorization = new URL(
+      (await beginConnection(readOnly, actor, ORIGIN, NOW)).authorisationUrl,
+    );
+    const prior = new URL(CALLBACK);
+    prior.searchParams.set('state', authorization.searchParams.get('state')!);
+    prior.searchParams.set('code', 'stub');
+    const unexpected = vi.fn<typeof fetch>();
+    await expect(finishConnection(runtime(), actor, prior, unexpected, NOW)).rejects.toMatchObject({
+      code: 'OAUTH_STATE',
+    });
+    expect(unexpected).not.toHaveBeenCalled();
+    const result = await finishConnection(readOnly, actor, prior, provider(readGrant), NOW);
+    expect((await status(runtime(), actor, NOW)).pending).toHaveLength(0);
+    await expect(
+      selectPractice(runtime(), actor, select(result.pendingId), NOW),
+    ).rejects.toMatchObject({ code: 'SCOPE' });
+    await connect();
+    await expect(accessToken(readOnly, unexpected, NOW)).rejects.toMatchObject({ code: 'SCOPE' });
+    expect(unexpected).not.toHaveBeenCalled();
+  });
+  it.each([
+    undefined,
+    readGrant + ' practicemanager.time',
+    readGrant.replace('offline_access', ''),
+    readGrant.replace('practicemanager.client.read', ''),
+  ])(
+    'rejects an unsafe or unverifiable rotation without overwriting the last credentials',
+    async (scope) => {
+      await connectRead();
+      const stored = await connection(readOnly);
+      const fetcher = vi.fn(async () =>
+        json({
+          access_token: 'opaque-new',
+          refresh_token: 'new-refresh',
+          token_type: 'Bearer',
+          expires_in: 1800,
+          scope,
+        }),
+      );
+      await expect(accessToken(readOnly, fetcher, NOW + 1800000)).rejects.toMatchObject({
+        code: 'SCOPE',
+      });
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(await connection(readOnly)).toMatchObject({
+        encrypted_tokens: stored?.encrypted_tokens,
+        reconnect_required: 1,
+        refresh_lease_token: null,
+      });
+    },
+  );
 });
 
 describe('runtime token rotation and persisted backoff', () => {

@@ -29,6 +29,8 @@ export default function XpmRuntimeSetup({
   const refresh = useCallback(async () => {
     const result = runtimeStatusSchema.safeParse(await xpmRequest('/api/xpm/status', csrf));
     if (!result.success) throw new Error('The runtime connection response could not be verified.');
+    setPermissionsConfirmed(false);
+    setResetConfirmed(false);
     setData(result.data);
   }, [csrf]);
   useEffect(() => {
@@ -64,6 +66,7 @@ export default function XpmRuntimeSetup({
     );
   const selected = choices.find((item) => item.key === selection);
   const ready = Boolean(data?.enabled && data.configured);
+  const readOnly = data?.readOnly === true;
   const params = new URLSearchParams(window.location.search);
   const callbackError = params.get('xpm_error');
   const resetComplete = params.get('xpm_reset') === 'complete';
@@ -73,17 +76,23 @@ export default function XpmRuntimeSetup({
         <div className="section-heading">
           <div>
             <p className="eyebrow">Practice Manager</p>
-            <h2>Connect, review the catalogue and prepare time exports</h2>
+            <h2>
+              {readOnly
+                ? 'Connect clients, jobs and groups'
+                : 'Connect, review the catalogue and prepare time exports'}
+            </h2>
           </div>
           <button className="button secondary" disabled={busy} onClick={() => void act(refresh)}>
             Refresh connection
           </button>
         </div>
-        <p className="muted">
-          Timekeeper continues to keep local time and Friday reports. Connecting grants client, job
-          and staff reads plus time access; catalogue changes and time sends remain separate
-          administrator actions.
-        </p>
+        {data && (
+          <p className="muted">
+            {readOnly
+              ? 'This connection reads Xero Practice Manager clients, groups and jobs. Time stays in Timekeeper. Sending time to Xero is disabled.'
+              : 'Timekeeper keeps local time and Friday reports. Connecting grants client, job and staff reads plus time access. Catalogue changes and time sends remain separate administrator actions.'}
+          </p>
+        )}
         {resetComplete && (
           <p className="message success" role="status">
             Xero confirmed revocation. Connect again with Practice Manager permissions.
@@ -135,18 +144,24 @@ export default function XpmRuntimeSetup({
             <span>Practice UUID</span>
             <code>{data.connection.tenantId}</code>
             <small>
-              A selected practice is not evidence that time export semantics have been verified.
+              {readOnly
+                ? 'Read-only Practice Manager connection.'
+                : 'A selected practice is not evidence that time export semantics have been verified.'}
             </small>
           </div>
         )}
-        <label>
-          <input
-            type="checkbox"
-            checked={permissionsConfirmed}
-            onChange={(event) => setPermissionsConfirmed(event.target.checked)}
-          />{' '}
-          I approve client, job, staff and reviewed-time permissions for this runtime app.
-        </label>
+        {data && (
+          <label>
+            <input
+              type="checkbox"
+              checked={permissionsConfirmed}
+              onChange={(event) => setPermissionsConfirmed(event.target.checked)}
+            />{' '}
+            {readOnly
+              ? 'I approve read-only access to Practice Manager clients, groups and jobs.'
+              : 'I approve client, job, staff and reviewed-time permissions for this runtime app.'}
+          </label>
+        )}
         <button
           className="button gold"
           disabled={busy || !ready || !permissionsConfirmed}
@@ -155,15 +170,19 @@ export default function XpmRuntimeSetup({
               const result = await xpmRequest<{ authorisationUrl: string }>(
                 '/api/xpm/oauth/start',
                 csrf,
-                { permissionsConfirmed: true },
+                { permissionsConfirmed: true, ...(readOnly ? { catalogueOnly: true } : {}) },
               );
               window.location.assign(
-                verifiedRuntimeAuthorisationUrl(result.authorisationUrl, window.location.origin),
+                verifiedRuntimeAuthorisationUrl(
+                  result.authorisationUrl,
+                  window.location.origin,
+                  readOnly,
+                ),
               );
             })
           }
         >
-          Connect runtime app with Xero
+          {readOnly ? 'Connect read-only with Xero' : 'Connect runtime app with Xero'}
         </button>
         {data?.resetConsentAvailable && !data.connection?.connected && (
           <div className="panel">
@@ -247,7 +266,9 @@ export default function XpmRuntimeSetup({
                   setConfirmation('');
                   await refresh();
                   setNotice(
-                    'Practice confirmed. Review catalogue mappings before switching the source.',
+                    readOnly
+                      ? 'Practice confirmed. Open Client groups to sync the directory.'
+                      : 'Practice confirmed. Review catalogue mappings before switching the source.',
                   );
                 })
               }
@@ -294,7 +315,7 @@ export default function XpmRuntimeSetup({
         </details>
       </section>
       <XpmCatalogueSetup csrf={csrf} runtime={data} onChanged={onCatalogueChanged} />
-      <XpmTimeSetup csrf={csrf} runtime={data} />
+      {data && !readOnly && <XpmTimeSetup csrf={csrf} runtime={data} />}
     </div>
   );
 }

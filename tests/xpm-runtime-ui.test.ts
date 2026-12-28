@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { xpmReadScopes } from '../src/xpm-read-contracts';
 import { verifiedXpmAuthorisationUrl } from '../src/xpm-read-api';
 import {
   verifiedRuntimeAuthorisationUrl,
   xpmRequest,
   xpmRuntimeScopes,
+  runtimeStatusSchema,
 } from '../src/xpm-runtime-api';
 
 const origin = 'https://timekeeper.example.test';
@@ -25,6 +27,34 @@ describe('runtime consent and mutation client', () => {
     const url = authorisation();
     expect(verifiedRuntimeAuthorisationUrl(url.href, origin)).toBe(url.href);
     expect(() => verifiedXpmAuthorisationUrl(url.href, origin)).toThrow();
+  });
+  it('requires an explicit catalogue-only profile and checks the exact requested URL against it', () => {
+    const response = {
+      enabled: true,
+      configured: true,
+      readOnly: true,
+      purpose: 'catalogue-only',
+      automaticWrites: false,
+      allowedScopes: xpmReadScopes,
+      pending: [],
+      connection: null,
+    };
+    expect(runtimeStatusSchema.safeParse(response).success).toBe(true);
+    for (const changes of [
+      { allowedScopes: xpmRuntimeScopes },
+      { readOnly: false },
+      { purpose: 'catalogue-and-reviewed-time' },
+      { resetConsentAvailable: true },
+    ])
+      expect(runtimeStatusSchema.safeParse({ ...response, ...changes }).success).toBe(false);
+    const url = authorisation();
+    expect(() => verifiedRuntimeAuthorisationUrl(url.href, origin, true)).toThrow();
+    url.searchParams.set('scope', xpmReadScopes.join(' '));
+    expect(verifiedRuntimeAuthorisationUrl(url.href, origin, true)).toBe(url.href);
+    expect(() => verifiedRuntimeAuthorisationUrl(url.href, origin)).toThrow();
+    expect(() => verifiedXpmAuthorisationUrl(url.href, origin)).toThrow();
+    url.searchParams.set('scope', xpmReadScopes.join(' ') + ' practicemanager.time');
+    expect(() => verifiedRuntimeAuthorisationUrl(url.href, origin, true)).toThrow();
   });
   it.each([
     (url: URL) =>

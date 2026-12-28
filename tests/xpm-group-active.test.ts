@@ -50,6 +50,21 @@ describe('active XPM client IDs for group sync', () => {
     }
   });
 
+  it('allows the catalogue-only runtime without widening permissions or accepting proof credentials', async () => {
+    const fetcher = vi.fn(async () => Response.json(page([client(1)])));
+    const restricted = { ...auth, catalogueOnly: true, scopes: XPM_READ_SCOPES };
+    expect(await fetchActiveClientIds(restricted, { fetcher })).toEqual(
+      new Set([client(1).uuid.toLowerCase()]),
+    );
+    await expect(
+      fetchActiveClientIds({ ...restricted, scopes: XPM_SCOPES }, { fetcher }),
+    ).rejects.toMatchObject({ code: 'SCOPE' });
+    await expect(
+      fetchActiveClientIds({ ...restricted, scopeProfile: 'read' }, { fetcher }),
+    ).rejects.toMatchObject({ code: 'CATALOGUE_AUTH' });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   it('requires the runtime grant before requesting any client data', async () => {
     const fetcher = vi.fn<typeof fetch>();
     await expect(

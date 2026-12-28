@@ -16,6 +16,7 @@ import {
 } from '../server/xpm-catalogue/runtime';
 import {
   catalogueReconciliation,
+  linkClientsForReports,
   reconcileCatalogue,
 } from '../server/xpm-catalogue/reconciliation';
 import { validCsrf } from './csrf';
@@ -56,7 +57,7 @@ export function xpmCatalogueRoutes(options: { fetcher?: typeof fetch; clock?: ()
   const stagedPaging = paging.extend({ after: xpmId.optional() });
   const body = async (context: { req: { json: () => Promise<unknown> } }) =>
     context.req.json().catch(() => null);
-  app.get('/status', async (c) => c.json(await catalogueStatus(c.env, c.get('actor'))));
+  app.get('/status', async (c) => c.json(await catalogueStatus(c.env, c.get('actor'), c.req.url)));
   app.post('/stage', async (c) => {
     const parsed = z
       .object({
@@ -94,17 +95,32 @@ export function xpmCatalogueRoutes(options: { fetcher?: typeof fetch; clock?: ()
   app.get('/runs/:id/reconciliation', async (c) =>
     c.json(await catalogueReconciliation(c.env, c.get('actor'), c.req.param('id'), clock())),
   );
+  const selection = z.strictObject({
+    planHash: z.string().regex(/^[a-f0-9]{64}$/),
+    expectedReviewRevision: revision,
+    expectedLocalRevision: revision,
+    xpmUuids: z.array(xpmId).min(1).max(200),
+  });
+  app.post('/runs/:id/link-clients', async (c) => {
+    const parsed = selection.safeParse(await body(c));
+    if (!parsed.success) return c.json({ error: 'Select up to 200 current client matches.' }, 400);
+    return c.json(
+      await linkClientsForReports(
+        c.env,
+        c.get('actor'),
+        c.req.url,
+        c.req.param('id'),
+        parsed.data,
+        clock(),
+      ),
+    );
+  });
   app.post('/runs/:id/reconcile', async (c) => {
-    const parsed = z
-      .object({
-        planHash: z.string().regex(/^[a-f0-9]{64}$/),
-        expectedReviewRevision: revision,
-        expectedLocalRevision: revision,
+    const parsed = selection
+      .extend({
         kind: z.enum(['client', 'job']),
         action: z.enum(['link', 'create']),
-        xpmUuids: z.array(xpmId).min(1).max(200),
       })
-      .strict()
       .safeParse(await body(c));
     if (!parsed.success)
       return c.json(

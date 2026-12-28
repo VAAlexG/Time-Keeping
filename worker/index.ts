@@ -83,6 +83,7 @@ import { xpmTimeRoutes } from './xpm-time-routes';
 import { getXpmCatalogueSelection } from '../server/xpm-catalogue/selection';
 import { catalogueSource, requireLegacyCatalogueSource } from '../server/xpm-catalogue/source';
 import { prepareCatalogueClassification } from '../server/xpm/classification';
+import { registeredXpm } from './registered-xpm';
 import { pilotEnabled, pilotTeam, restrictToPilot, runPilot } from '../server/xpm-groups/pilot';
 import { groupOptions, groupsEnabled, readGroups, syncGroups } from '../server/xpm-groups/runtime';
 import { XpmProblem } from '../server/xpm/types';
@@ -559,6 +560,8 @@ export function createApp(
       role,
     });
     context.set('actor', actor);
+    if (!options.xpmReadOnly && context.req.path.startsWith('/api/xpm'))
+      context.env = registeredXpm(context.env, context.req.url);
     if (!['GET', 'HEAD', 'OPTIONS'].includes(context.req.method) && !validCsrf(context))
       return context.json(
         { error: 'Your request security token is invalid. Refresh and try again.' },

@@ -154,7 +154,23 @@ async function summary(db: D1Database, run: CatalogueRun) {
   };
 }
 
-export async function catalogueStatus(env: CatalogueEnv, actor: XpmActor) {
+const LIVE_ORIGIN = 'https://versatiletimekeeping.com.au';
+
+export function reportLinksEnabled(env: CatalogueEnv, url?: string) {
+  return (
+    !!url &&
+    new URL(url).origin === LIVE_ORIGIN &&
+    env.XPM_REDIRECT_URI === LIVE_ORIGIN + '/api/xpm/oauth/callback' &&
+    env.XPM_ENABLED === 'true' &&
+    env.XPM_CATALOGUE_ENABLED === 'true' &&
+    env.XPM_TIME_ENABLED === 'false' &&
+    env.XERO_ENABLED === 'false' &&
+    env.XPM_READ_ENABLED !== 'true' &&
+    env.XPM_PILOT_TEAM === undefined
+  );
+}
+
+export async function catalogueStatus(env: CatalogueEnv, actor: XpmActor, url?: string) {
   requireAdmin(actor);
   const state = await catalogueSource(env.DB);
   const [current, recent, legacy] = await Promise.all([
@@ -168,6 +184,12 @@ export async function catalogueStatus(env: CatalogueEnv, actor: XpmActor) {
   ]);
   return {
     enabled: env.XPM_ENABLED === 'true' && env.XPM_CATALOGUE_ENABLED === 'true',
+    canLinkClients:
+      reportLinksEnabled(env, url) &&
+      state.source === 'legacy' &&
+      current?.connected === 1 &&
+      current.reconnect_required === 0 &&
+      legacy?.n === 0,
     source: state.source,
     tenantId: state.tenant_id,
     generation: state.generation,
@@ -632,6 +654,110 @@ export async function saveCatalogueMappings(
     ),
   ]);
   return summary(env.DB, await loadRun(env.DB, id));
+}
+
+/** Internal write side for linkClientsForReports. Never accept local IDs or fingerprints from the browser. */
+export async function commitReportLinks(
+  env: CatalogueEnv,
+  actor: XpmActor,
+  url: string,
+  run: CatalogueRun,
+  localRevision: number,
+  planHash: string,
+  links: { uuid: string; localId: string; fingerprint: string }[],
+  now: number,
+) {
+  enabled(env, actor);
+  if (!reportLinksEnabled(env, url) || !links.length || links.length > 200)
+    problem('CATALOGUE_LINKS_DISABLED', 'Direct client linking is unavailable here.', 403);
+  const db = env.DB;
+  const selected = fence(run);
+  const batch = JSON.stringify(links);
+  // CROSS JOIN keeps the bounded JSON list outermost for indexed lookups.
+  // A newer completed snapshot supersedes an earlier review for this operation.
+  // Compare the grant, inventory, stage, review and all fingerprints at the write.
+  await atomic(db, [
+    guard(
+      db,
+      `${selected.sql} AND ${NO_LEGACY_RUN}
+      AND EXISTS(SELECT 1 FROM xpm_catalogue_control WHERE id=1 AND source='legacy'
+        AND local_revision=? AND promotion_run_id IS NULL AND collection_lease_until<=?)
+      AND EXISTS(SELECT 1 FROM xpm_time_control WHERE id=1 AND paused=1)
+      AND EXISTS(SELECT 1 FROM xpm_catalogue_runs r WHERE r.id=? AND r.review_revision=?
+        AND r.tenant_id=? AND r.connection_id=? AND r.connection_revision=? AND r.base_generation=?
+        AND r.state='staged' AND r.snapshot_sha256=? AND r.completed_at=? AND r.completed_at>?
+        AND NOT EXISTS(SELECT 1 FROM xpm_catalogue_runs newer
+          WHERE newer.tenant_id=r.tenant_id AND newer.connection_id=r.connection_id
+          AND newer.connection_revision=r.connection_revision AND newer.base_generation=r.base_generation
+          AND newer.state IN ('staged','reviewed') AND
+          (newer.started_at>r.started_at OR (newer.started_at=r.started_at AND newer.rowid>r.rowid))))`,
+      [
+        ...selected.values,
+        localRevision,
+        now,
+        run.id,
+        run.review_revision,
+        run.tenant_id,
+        run.connection_id,
+        run.connection_revision,
+        run.base_generation,
+        run.snapshot_sha256,
+        run.completed_at,
+        now - SNAPSHOT_AGE,
+      ],
+    ),
+    db
+      .prepare(
+        `INSERT INTO xpm_catalogue_client_links
+        (tenant_id,client_uuid,client_id,created_by,created_at,last_seen_run_id,last_seen_at)
+      SELECT ?,i.xpm_uuid,c.id,?,?,i.run_id,? FROM json_each(?) q
+      CROSS JOIN xpm_catalogue_items i ON i.run_id=? AND i.kind='client' AND i.xpm_uuid=(q.value->>'$.uuid')
+      CROSS JOIN clients c ON c.id=(q.value->>'$.localId') AND c.active=1
+      WHERE ${CLIENT_FP('c')}=(q.value->>'$.fingerprint')`,
+      )
+      .bind(run.tenant_id, actor.id, now, now, batch, run.id),
+    // No upserts. Any existing local or remote identity aborts the entire batch.
+    db
+      .prepare(
+        `INSERT INTO xpm_catalogue_decisions
+      (run_id,kind,xpm_uuid,action,local_id,local_fingerprint,decided_by,decided_at)
+      SELECT ?,'client',q.value->>'$.uuid','existing',q.value->>'$.localId',q.value->>'$.fingerprint',?,?
+      FROM json_each(?) q`,
+      )
+      .bind(run.id, actor.id, now, batch),
+    guard(
+      db,
+      `(SELECT COUNT(*) FROM json_each(?) q
+      CROSS JOIN xpm_catalogue_client_links l ON l.tenant_id=? AND l.client_uuid=(q.value->>'$.uuid')
+        AND l.client_id=(q.value->>'$.localId') AND l.last_seen_run_id=?
+      CROSS JOIN xpm_catalogue_decisions d ON d.run_id=l.last_seen_run_id AND d.kind='client'
+        AND d.xpm_uuid=l.client_uuid AND d.action='existing' AND d.local_id=l.client_id)=?`,
+      [batch, run.tenant_id, run.id, links.length],
+    ),
+    // The identity inventory changed without modifying client or job rows. Invalidate
+    // other previews and bulk proposals just as a local inventory revision would.
+    db
+      .prepare(
+        'UPDATE xpm_catalogue_control SET local_revision=local_revision+1,updated_at=? WHERE id=1',
+      )
+      .bind(now),
+    db
+      .prepare(
+        `UPDATE xpm_catalogue_runs SET review_revision=review_revision+1,state='staged',
+      preview_hash=NULL,preview_json=NULL,preview_local_revision=NULL,reviewed_by=NULL,reviewed_at=NULL
+      WHERE id=? OR (state='reviewed' AND preview_local_revision=?)`,
+      )
+      .bind(run.id, localRevision),
+    event(
+      db,
+      actor,
+      run,
+      'clients_linked_for_reports',
+      { count: links.length, planHash, reviewRevision: run.review_revision, localRevision },
+      now,
+    ),
+  ]);
+  return summary(db, await loadRun(db, run.id));
 }
 
 async function validatedPlan(db: D1Database, run: CatalogueRun) {

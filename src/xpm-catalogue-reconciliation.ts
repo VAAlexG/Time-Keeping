@@ -47,6 +47,7 @@ const reconciliationSchema = z.object({
           clientName: z.string().optional(),
         }),
         category,
+        reportLinkEligible: z.boolean().optional(),
         reason: z.string(),
         decision: z
           .object({ action: z.enum(['existing', 'link', 'create']), localId: uuid })
@@ -170,11 +171,25 @@ export const reconciliationLabels: Record<ReconciliationCategory, string> = {
   parent_pending: 'Review client first',
 };
 
+export function eligibleReportClient(row: ReconciliationItem): row is ReconciliationItem & {
+  match: NonNullable<ReconciliationItem['match']>;
+} {
+  return (
+    row.kind === 'client' &&
+    row.category === 'suggested' &&
+    row.reportLinkEligible === true &&
+    row.decision === null &&
+    row.match?.active === true &&
+    row.match.clientId === null
+  );
+}
+
 /** A deliberate action covers the original selection only; each mutation is sent once. */
 export async function saveReconciliationGroup({
   initialPlan,
   kind,
   action,
+  reportClientUuids,
   csrf,
   request = xpmRequest,
   isCurrent = () => true,
@@ -183,7 +198,8 @@ export async function saveReconciliationGroup({
 }: {
   initialPlan: CatalogueReconciliation;
   kind: CatalogueKind;
-  action: 'link' | 'create';
+  action: 'link' | 'create' | 'link-clients';
+  reportClientUuids?: readonly string[];
   csrf: string;
   request?: typeof xpmRequest;
   isCurrent?: () => boolean;
@@ -191,14 +207,31 @@ export async function saveReconciliationGroup({
   onProgress?: (savedCount: number, totalCount: number) => void;
 }) {
   let plan = parseReconciliation(initialPlan);
-  const chosenCategory = action === 'link' ? 'suggested' : 'new';
+  const reporting = action === 'link-clients';
+  const requested = new Set(reportClientUuids);
+  if (
+    reporting &&
+    (kind !== 'client' || !requested.size || requested.size !== reportClientUuids?.length)
+  )
+    changed('Choose the client links again from the current preview.');
+  const chosenCategory = action === 'create' ? 'new' : 'suggested';
   const chosen = plan.items
-    .filter((row) => row.kind === kind && row.category === chosenCategory)
+    .filter((row) =>
+      reporting
+        ? requested.has(row.xpmUuid) && eligibleReportClient(row)
+        : row.kind === kind && row.category === chosenCategory,
+    )
     .map((row) => ({
       xpmUuid: row.xpmUuid,
       localId: row.match?.id ?? null,
       reservedId: row.decision?.localId ?? null,
     }));
+  if (
+    reporting &&
+    (chosen.length !== requested.size ||
+      new Set(chosen.map((row) => row.localId)).size !== chosen.length)
+  )
+    changed('Some selected clients no longer have a unique match. Refresh the review.');
   let savedCount = 0;
   let run: CatalogueReview | null = null;
   const current = () => {
@@ -220,18 +253,19 @@ export async function saveReconciliationGroup({
       if (
         !row ||
         row.category !== chosenCategory ||
+        (reporting && !eligibleReportClient(row)) ||
         (row.decision?.localId ?? null) !== selected.reservedId ||
         (row.match?.id ?? null) !== selected.localId
       )
         changed('One of the selected records now needs a different decision. Refresh the review.');
     }
     const batch = chosen.slice(savedCount, savedCount + plan.batchSize);
-    const result = await request(`/api/xpm-catalogue/runs/${plan.runId}/reconcile`, csrf, {
+    const endpoint = reporting ? 'link-clients' : 'reconcile';
+    const result = await request(`/api/xpm-catalogue/runs/${plan.runId}/${endpoint}`, csrf, {
       planHash: plan.planHash,
       expectedReviewRevision: plan.reviewRevision,
       expectedLocalRevision: plan.localRevision,
-      kind,
-      action,
+      ...(reporting ? {} : { kind, action }),
       xpmUuids: batch.map((row) => row.xpmUuid),
     });
     const parsed = z.object({ run: catalogueReviewSchema, savedCount: integer }).safeParse(result);
@@ -248,7 +282,7 @@ export async function saveReconciliationGroup({
     const next = await readReconciliation(csrf, plan.runId, request);
     if (
       next.reviewRevision !== run.reviewRevision ||
-      next.localRevision !== initialPlan.localRevision
+      next.localRevision !== plan.localRevision + (reporting ? 1 : 0)
     )
       changed();
     const acknowledged = new Map(
@@ -259,6 +293,7 @@ export async function saveReconciliationGroup({
       if (
         !row?.decision ||
         !['reviewed', 'existing'].includes(row.category) ||
+        (reporting && (row.category !== 'existing' || row.decision.action !== 'existing')) ||
         (action === 'create'
           ? row.decision.action !== 'create' ||
             (selected.reservedId !== null && row.decision.localId !== selected.reservedId)

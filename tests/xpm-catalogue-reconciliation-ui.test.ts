@@ -7,8 +7,9 @@ import type {
   ReconciliationCandidate,
   ReconciliationItem,
 } from '../server/xpm-catalogue/runtime-types';
-import { CatalogueReconciliationSummary } from '../src/XpmCatalogueSetup';
+import { CatalogueReconciliationSummary, ClientReportLinks } from '../src/XpmCatalogueSetup';
 import {
+  eligibleReportClient,
   filterReconciliation,
   mappingCandidates,
   parseReconciliation,
@@ -88,21 +89,26 @@ function server(
       options.beforeRead?.(current, ++reads);
       return structuredClone(counted(current));
     }
+    const reporting = _path === `/api/xpm-catalogue/runs/${RUN}/link-clients`;
     const input = value as ReconcileCatalogueInput;
     mutations.push(structuredClone(input));
     if (options.failMutation)
       throw new XpmApiError('The response was not received. Refresh the review.', 'NETWORK', 0);
     for (const id of input.xpmUuids) {
-      const row = current.items.find((row) => row.kind === input.kind && row.xpmUuid === id)!;
+      const row = current.items.find(
+        (row) => row.kind === (reporting ? 'client' : input.kind) && row.xpmUuid === id,
+      )!;
       row.decision = {
-        action: input.action,
+        action: reporting ? 'existing' : input.action,
         localId:
-          input.action === 'link'
+          reporting || input.action === 'link'
             ? row.match!.id
             : (row.decision?.localId ?? id.replace('30000000', '90000000')),
       };
-      row.category = 'reviewed';
+      row.category = reporting ? 'existing' : 'reviewed';
+      if (reporting) row.reportLinkEligible = false;
     }
+    if (reporting) current.localRevision++;
     current.reviewRevision++;
     current.planHash = 'b'.repeat(63) + String(current.reviewRevision % 10);
     const run = {
@@ -137,6 +143,133 @@ const save = (
     request,
     ...changes,
   });
+
+describe('Link clients for reports', () => {
+  const match = (n: number, changes: Partial<ReconciliationItem> = {}) =>
+    item(n, {
+      category: 'suggested',
+      match: candidate(n),
+      reportLinkEligible: true,
+      ...changes,
+    });
+  const confirmed = (
+    initial: CatalogueReconciliation,
+    remote: ReturnType<typeof server>,
+    ids = initial.items.filter(eligibleReportClient).map((row) => row.xpmUuid),
+  ) => save(initial, remote.request, { action: 'link-clients', reportClientUuids: ids });
+
+  it('previews only eligible pairs and keeps report confirmation separate from the catalogue switch', () => {
+    const initial = plan([
+      ...Array.from({ length: 51 }, (_, i) => match(i + 1)),
+      match(70, { reportLinkEligible: false }),
+      match(71, { reportLinkEligible: undefined }),
+      match(72, { match: { ...candidate(72), active: false } }),
+      match(73, { decision: { action: 'create', localId: candidate(73).id } }),
+      match(74, { category: 'conflict' }),
+      match(75, { kind: 'job', parentUuid: uuid(1) }),
+      item(76),
+    ]);
+    const render = (disabled: boolean) =>
+      renderToStaticMarkup(
+        createElement(ClientReportLinks, { plan: initial, disabled, onLink: () => undefined }),
+      );
+    const html = render(false);
+    for (const label of [
+      'Link clients for reports',
+      'Preview 51 exact client matches',
+      '1–50 of 51 matches',
+      'New client 50',
+      'Existing record 50',
+      '51 of 51 selected across all pages',
+      'Confirm 51 client links for reports',
+      'Jobs, time entries and Xero stay unchanged',
+      'No clients will be created',
+    ])
+      expect(html).toContain(label);
+    expect(html).toContain('Clear all selections');
+    expect(html.match(/type="checkbox"/g)).toHaveLength(50);
+    expect(html.match(/checked=""/g)).toHaveLength(50);
+    expect(html).not.toContain('Existing record 51');
+    expect(html).not.toContain('Create all new');
+    expect(render(true)).toMatch(
+      /<button[^>]*disabled=""[^>]*>Confirm 51 client links for reports<\/button>/,
+    );
+    expect(initial.items.filter(eligibleReportClient)).toHaveLength(51);
+  });
+
+  it('persists only selected matches across verified batches with fresh local and review revisions', async () => {
+    const initial = plan([
+      ...Array.from({ length: 202 }, (_, i) => match(i + 1)),
+      match(203, { reportLinkEligible: false }),
+    ]);
+    initial.items[0].xpmUuid = 'aa000000-0000-0000-0000-000000000001';
+    const remote = server(initial, {
+      afterSave: (next, call) => {
+        if (call === 1) next.items.at(-1)!.reportLinkEligible = true;
+      },
+    });
+    const chosen = initial.items.slice(0, 201).map((row) => row.xpmUuid);
+    const result = await confirmed(initial, remote, chosen);
+    expect(remote.calls.mock.calls[0]).toEqual([
+      `/api/xpm-catalogue/runs/${RUN}/link-clients`,
+      'synthetic-csrf',
+      {
+        expectedReviewRevision: 0,
+        expectedLocalRevision: 7,
+        planHash: initial.planHash,
+        xpmUuids: chosen.slice(0, 200),
+      },
+    ]);
+    expect(remote.calls.mock.calls[2][2]).toEqual({
+      expectedReviewRevision: 1,
+      expectedLocalRevision: 8,
+      planHash: 'b'.repeat(63) + '1',
+      xpmUuids: chosen.slice(200),
+    });
+    expect(result.savedCount).toBe(201);
+    expect(result.plan.counts.client.existing).toBe(201);
+    expect(result.plan.counts.client.suggested).toBe(2);
+    expect(result.plan.items.slice(-2).every((row) => !row.decision)).toBe(true);
+    expect(initial.reviewRevision).toBe(0);
+  });
+  it('rejects ineligible, missing, repeated or competing selections before any mutation', async () => {
+    const initial = plan([
+      match(1),
+      match(2, { match: candidate(1) }),
+      match(3, { reportLinkEligible: false }),
+    ]);
+    const remote = server(initial);
+    for (const ids of [[], [uuid(3)], [uuid(4)], [uuid(1), uuid(1)], [uuid(1), uuid(2)]]) {
+      await expect(confirmed(initial, remote, ids)).rejects.toMatchObject({
+        code: 'RECONCILIATION_CHANGED',
+      });
+    }
+    expect(remote.calls).not.toHaveBeenCalled();
+  });
+  it.each(['eligible', 'acknowledgement', 'revision'])(
+    'stops if the next %s check fails',
+    async (field) => {
+      const initial = plan(Array.from({ length: 201 }, (_, i) => match(i + 1)));
+      const remote = server(initial, {
+        afterSave: (next) => {
+          if (field === 'eligible') next.items.at(-1)!.reportLinkEligible = false;
+          if (field === 'acknowledgement') next.items[0].decision!.action = 'link';
+          if (field === 'revision') next.localRevision++;
+        },
+      });
+      await expect(confirmed(initial, remote)).rejects.toMatchObject({
+        code: 'RECONCILIATION_CHANGED',
+      });
+      expect(remote.mutations).toHaveLength(1);
+    },
+  );
+  it('never retries an uncertain report link mutation', async () => {
+    const initial = plan([match(1)]);
+    const remote = server(initial, { failMutation: true });
+    await expect(confirmed(initial, remote)).rejects.toMatchObject({ code: 'NETWORK' });
+    expect(remote.calls).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('whole-category reconciliation actions', () => {
   it('saves all 347 new clients across two verified batches, without including jobs or conflicts', async () => {

@@ -6,6 +6,12 @@ The default view includes every group, including empty ones, and members found o
 
 Search a client or group name, choose a group, or browse the members in the directory. Searching finds whole groups so that subtotals do not silently lose members. The CSV contains the visible groups, including empty groups, each membership and link status. Treat this export as client data.
 
+## Link existing clients for reports
+
+On the live site, the administrator can **Fetch clients and jobs for review** in Practice Manager and open **Link clients for reports**. Preview the eligible pairs in the latest staged review. Exclude any uncertain pair before confirming. Only unique exact active matches without competing claims, conflicting identities, previous decisions or conflicting codes qualify. The client and job catalogue stays on its current source.
+
+Confirmation writes durable practice and client links and matching review decisions. It does not add clients, link jobs, send time or edit Xero records. Completed batches of up to 200 clients remain linked if a later request stops. Reopen the same review to check its current state before continuing. Refresh reports to see the linked hours, including relevant historical entries. The group filter in regular time entry still requires a separately promoted catalogue.
+
 ## Time reporting
 
 **Time report** accepts 1–366 inclusive Brisbane dates and starts at month to date. It applies the latest synced membership to the chosen period. It cannot reconstruct former memberships or show time from a client that has since left all selected groups.

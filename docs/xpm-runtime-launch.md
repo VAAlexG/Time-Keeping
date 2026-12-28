@@ -1,6 +1,6 @@
 # Practice Manager app integration
 
-This branch mounts the Practice Manager connection, catalogue review and time-delivery workflow in the full Timekeeper Worker and existing React application. It is a local deployment candidate. Local tests and mocked provider responses do not establish that a live practice is connected or that its create/readback semantics have been verified.
+The production profile requests read access to clients and jobs for group reporting. The administrator must authorise the app in Xero and confirm the exact practice in Timekeeper. Deploying this profile does not grant access, publish a catalogue or start time delivery.
 
 ## Deployment and consent
 
@@ -16,6 +16,20 @@ Apply the additive D1 migrations in numerical order before enabling the runtime 
 
 The existing database binding and deployment name in the repository describe the existing app. An isolated validation deployment needs its own explicitly reviewed Worker name, D1 binding, Access audience, callback and delivery settings. Do not reuse the original proof deployment's inline commands for this app.
 
+### Production group reporting
+
+Use the live hostname and the exact HTTPS callback ending in `/api/xpm/oauth/callback` on the registered web app. Keep `XPM_ENABLED`, `XPM_CATALOGUE_ENABLED`, `XPM_CATALOGUE_ONLY` and `XPM_USE_REGISTERED_APP` set to `true`. Keep `XERO_ENABLED`, `XPM_TIME_ENABLED`, `XPM_READ_ENABLED` and `XPM_CONSENT_RESET_ENABLED` explicitly `false`. Omit the pilot roster. Redact request query strings in logs. Access and administrator checks still apply to the callback.
+
+The registered-app option uses the live Worker's existing `XERO_CLIENT_ID` and `XERO_CLIENT_SECRET` for the same Xero developer application. It requires a dedicated `XPM_TOKEN_KEY`. Create this independent 32-byte key once, store it as a Worker secret and retain it across deployments. No Projects tokens, private-test grant, consent resets or test encryption keys are used. The adapter refuses other hosts, conflicting credentials or permission settings.
+
+The requested scopes are `openid profile email offline_access practicemanager.client.read practicemanager.job.read`. Extra staff, time, Accounting and HQ permissions are rejected. Inspect the consent screen before approving. If Xero returns a broader grant for a previously connected application, stop and review the app registration. Do not revoke a shared grant automatically.
+
+After authorisation select the intended practice, sync the group directory and use a fresh catalogue review to [link existing clients for reports](xpm-client-groups.md#link-existing-clients-for-reports). Local client and job rows and the source remain unchanged.
+
+### Separate full runtime for controlled testing
+
+The following settings describe the separate runtime with the registered-app and catalogue-only options omitted.
+
 | Setting                 | Purpose                                               | Initial value                                     |
 | ----------------------- | ----------------------------------------------------- | ------------------------------------------------- |
 | `XPM_ENABLED`           | Allows the separate runtime connection flow           | `false`                                           |
@@ -28,7 +42,7 @@ The existing database binding and deployment name in the repository describe the
 
 Keep runtime secrets out of client builds, command fields, logs and browser responses. The independent encryption key and the `timekeeper:xpm:tenant:<uuid>:v1` context separate runtime credentials from the earlier proof storage. Do not populate runtime credentials by copying encrypted proof rows.
 
-Runtime consent requests exactly:
+This broader runtime requests the following scopes.
 
 ```text
 openid profile email offline_access

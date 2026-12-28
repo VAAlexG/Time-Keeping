@@ -357,6 +357,31 @@ describe('mounted runtime boundaries', () => {
     }
   });
 
+  it('binds acknowledgement to the runtime grant and blocks all time routes on a catalogue-only connection', async () => {
+    const config = bindings({ XPM_CATALOGUE_ONLY: 'true', XPM_TIME_ENABLED: 'false' });
+    const admin = await signIn(config);
+    const permissions = { permissionsConfirmed: true, catalogueOnly: true };
+    const path = '/api/xpm/oauth/start';
+    expect((await call(config, admin, path, { permissionsConfirmed: true })).status).toBe(400);
+    expect((await call(bindings(), admin, path, permissions)).status).toBe(400);
+    const result = await good<{ authorisationUrl: string }>(config, admin, path, permissions);
+    expect(new URL(result.authorisationUrl).searchParams.get('scope')).toBe(
+      'openid profile email offline_access practicemanager.client.read practicemanager.job.read',
+    );
+    for (const XPM_TIME_ENABLED of ['false', 'true']) {
+      const profile = { ...config, XPM_TIME_ENABLED };
+      expect(await good(profile, admin, '/api/xpm-time/setup')).toMatchObject({
+        enabled: false,
+        localUsers: [],
+        localJobs: [],
+      });
+      expect((await call(profile, admin, '/api/xpm-time/staff')).status).toBe(503);
+      expect((await call(profile, admin, '/api/xpm-time/deliveries/abc/send', {})).status).toBe(
+        503,
+      );
+    }
+  });
+
   it('requires admin, CSRF and explicit broader-consent acknowledgement, and remains denied by proof mode', async () => {
     const config = bindings({
       XPM_ENABLED: 'false',

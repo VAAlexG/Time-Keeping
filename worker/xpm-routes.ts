@@ -70,13 +70,26 @@ export function xpmRoutes() {
     context.json(await status(context.env, context.get('actor'))),
   );
   app.post('/oauth/start', async (context) => {
+    const catalogueOnly = context.env.XPM_CATALOGUE_ONLY === 'true';
     const confirmation = z
-      .object({ permissionsConfirmed: z.literal(true), resetConsent: z.literal(true).optional() })
+      .object({
+        permissionsConfirmed: z.literal(true),
+        catalogueOnly: z.literal(true).optional(),
+        resetConsent: z.literal(true).optional(),
+      })
       .strict()
       .safeParse(await context.req.json().catch(() => null));
-    if (!confirmation.success)
+    if (
+      !confirmation.success ||
+      catalogueOnly !== (confirmation.data.catalogueOnly === true) ||
+      (catalogueOnly && confirmation.data.resetConsent)
+    )
       return context.json(
-        { error: 'Confirm the client, job, staff and reviewed-time permissions.' },
+        {
+          error: catalogueOnly
+            ? 'Confirm read access to clients and jobs.'
+            : 'Confirm the client, job, staff and reviewed-time permissions.',
+        },
         400,
       );
     return context.json(

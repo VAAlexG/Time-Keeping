@@ -31,6 +31,8 @@ export interface Env {
   XPM_REDIRECT_URI?: string;
   XPM_TOKEN_KEY?: string;
   XPM_CATALOGUE_ENABLED?: string;
+  XPM_CATALOGUE_ONLY?: string;
+  XPM_USE_REGISTERED_APP?: string;
   XPM_TIME_ENABLED?: string;
   RUNNING_TIMER_ALERT_HOURS?: string;
   LONG_ENTRY_ALERT_HOURS?: string;

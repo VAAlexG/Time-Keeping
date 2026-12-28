@@ -20,6 +20,7 @@ import {
   reviewStaffMapping,
   reviewTaskMapping,
   setTimePaused,
+  timeEnabled,
   timeStatus,
   XpmTimeProblem,
   type TimeAuth,
@@ -37,7 +38,7 @@ async function runtimeAuth(env: Env): Promise<TimeAuth> {
 }
 async function refreshedStatus(env: Env, actor: User) {
   // A vanished worker leaves durable uncertainty. Status recovery never issues a provider request.
-  if (env.XPM_TIME_ENABLED === 'true') await quarantineExpiredDeliveries(env);
+  if (timeEnabled(env)) await quarantineExpiredDeliveries(env);
   return timeStatus(env, actor);
 }
 async function discover<T>(env: Env, read: (auth: TimeAuth) => Promise<T>): Promise<T> {

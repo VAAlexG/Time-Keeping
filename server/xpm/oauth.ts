@@ -7,7 +7,7 @@ import {
   requireEnabled,
   requireUuid,
   verifiedScopes,
-  XPM_SCOPES,
+  runtimeScopes,
   XpmGrantScopeProblem,
   XpmProblem,
   type PracticeChoice,
@@ -20,6 +20,7 @@ import {
 const CALLBACK = '/api/xpm/oauth/callback';
 const TEN_MINUTES = 600_000;
 const RESET_PREFIX = 'reset.';
+const CATALOGUE_PREFIX = 'catalogue.';
 const REVOCATION_URL = 'https://identity.xero.com/connect/revocation';
 const tokenContext = (tenantId: string) => `timekeeper:xpm:tenant:${tenantId}:v1`;
 const pendingContext = (stateHash: string) => `timekeeper:xpm:pending:${stateHash}:v1`;
@@ -89,6 +90,7 @@ function config(env: XpmEnv): string {
 /** Recovery is explicitly enabled only on the isolated, disconnected test deployment. */
 async function consentResetAvailable(env: XpmEnv, now: number): Promise<boolean> {
   if (
+    env.XPM_CATALOGUE_ONLY === 'true' ||
     env.XPM_CONSENT_RESET_ENABLED !== 'true' ||
     env.XPM_ENABLED !== 'true' ||
     env.XPM_CATALOGUE_ENABLED !== 'false' ||
@@ -122,6 +124,7 @@ async function readTokens(
   value: string,
   key: string | undefined,
   context: string,
+  catalogueOnly: boolean,
 ): Promise<TokenSet> {
   let tokens: unknown;
   try {
@@ -144,14 +147,14 @@ async function readTokens(
     )
   )
     throw new XpmProblem('TOKEN_STORAGE', 'Stored XPM credentials are incomplete.', 503);
-  verifiedScopes(tokens.scope);
+  verifiedScopes(tokens.scope, catalogueOnly);
   return tokens as unknown as TokenSet;
 }
 
 /** Claims are read only from the access token returned directly by Xero's token endpoint.
  * They are grant metadata, never a substitute for the application's Access JWT verification.
  */
-function tokenGrant(body: Record<string, unknown>, previous?: TokenSet) {
+function tokenGrant(body: Record<string, unknown>, catalogueOnly: boolean, previous?: TokenSet) {
   let claim: unknown;
   try {
     claim = decodeJwt(String(body.access_token)).scope;
@@ -167,11 +170,11 @@ function tokenGrant(body: Record<string, unknown>, previous?: TokenSet) {
   let responseScopes: string[] | null;
   let claimScopes: string[] | null;
   try {
-    responseScopes = body.scope === undefined ? null : verifiedScopes(body.scope);
-    claimScopes = claimValue === undefined ? null : verifiedScopes(claimValue);
+    responseScopes = body.scope === undefined ? null : verifiedScopes(body.scope, catalogueOnly);
+    claimScopes = claimValue === undefined ? null : verifiedScopes(claimValue, catalogueOnly);
   } catch (error) {
     if (error instanceof XpmProblem && error.code === 'SCOPE')
-      throw new XpmGrantScopeProblem(body.scope, claimValue);
+      throw new XpmGrantScopeProblem(body.scope, claimValue, false, catalogueOnly);
     throw error;
   }
   if (
@@ -179,10 +182,10 @@ function tokenGrant(body: Record<string, unknown>, previous?: TokenSet) {
     claimScopes &&
     JSON.stringify(responseScopes) !== JSON.stringify(claimScopes)
   )
-    throw new XpmGrantScopeProblem(body.scope, claimValue, true);
+    throw new XpmGrantScopeProblem(body.scope, claimValue, true, catalogueOnly);
   const returnedScopes = responseScopes ?? claimScopes;
   if (previous && returnedScopes) {
-    const previousScopes = verifiedScopes(previous.scope);
+    const previousScopes = verifiedScopes(previous.scope, catalogueOnly);
     if (returnedScopes.some((scope) => !previousScopes.includes(scope)))
       throw new XpmProblem(
         'SCOPE',
@@ -194,12 +197,14 @@ function tokenGrant(body: Record<string, unknown>, previous?: TokenSet) {
     return { scope: responseScopes.join(' '), scopeEvidence: 'token_response' as const };
   if (claimScopes)
     return { scope: claimScopes.join(' '), scopeEvidence: 'access_token_claim' as const };
-  if (previous)
+  // A catalogue-only rotation needs fresh scope evidence before a replacement
+  // token is persisted. The original runtime keeps its unchanged-grant path.
+  if (previous && !catalogueOnly)
     return {
       scope: verifiedScopes(previous.scope).join(' '),
       scopeEvidence: 'unchanged_refresh_grant' as const,
     };
-  throw new XpmGrantScopeProblem(body.scope, claimValue);
+  throw new XpmGrantScopeProblem(body.scope, claimValue, false, catalogueOnly);
 }
 
 async function exchange(
@@ -260,7 +265,7 @@ async function exchange(
     throw new XpmProblem('TOKEN_RESPONSE', 'Xero returned an incomplete token response.', 503);
   let grant: ReturnType<typeof tokenGrant>;
   try {
-    grant = tokenGrant(body, previous);
+    grant = tokenGrant(body, env.XPM_CATALOGUE_ONLY === 'true', previous);
   } catch (error) {
     if (
       !resetConsent ||
@@ -362,7 +367,9 @@ export async function beginConnection(
       'Apply the runtime XPM authorisation migration before setup.',
       503,
     );
-  const state = (resetConsent ? RESET_PREFIX : '') + randomSecret();
+  const catalogueOnly = env.XPM_CATALOGUE_ONLY === 'true';
+  const state =
+    (catalogueOnly ? CATALOGUE_PREFIX : resetConsent ? RESET_PREFIX : '') + randomSecret();
   await env.DB.batch([
     env.DB.prepare(
       'DELETE FROM xpm_oauth_states WHERE MAX(expires_at,COALESCE(selection_expires_at,0))<=?',
@@ -387,7 +394,7 @@ export async function beginConnection(
     response_type: 'code',
     client_id: env.XPM_CLIENT_ID!,
     redirect_uri: redirect,
-    scope: XPM_SCOPES.join(' '),
+    scope: runtimeScopes(catalogueOnly).join(' '),
     state,
   }).toString();
   return { authorisationUrl: url.href };
@@ -409,7 +416,11 @@ export async function finishConnection(
   )
     throw new XpmProblem('OAUTH_STATE', 'Invalid XPM callback.');
   const state = url.searchParams.get('state');
-  if (!state || state.length > 200)
+  if (
+    !state ||
+    state.length > 200 ||
+    state.startsWith(CATALOGUE_PREFIX) !== (env.XPM_CATALOGUE_ONLY === 'true')
+  )
     throw new XpmProblem('OAUTH_STATE', 'Start a new XPM authorisation request.');
   const stateHash = await sha256(state);
   const consumed = await env.DB.prepare(
@@ -466,7 +477,7 @@ export async function finishConnection(
       now + TEN_MINUTES,
       await encrypt(grant.tokens, env.XPM_TOKEN_KEY, pendingContext(stateHash)),
       grant.expiresAt,
-      JSON.stringify(verifiedScopes(grant.tokens.scope)),
+      JSON.stringify(verifiedScopes(grant.tokens.scope, env.XPM_CATALOGUE_ONLY === 'true')),
       JSON.stringify(choices),
       stateHash,
     )
@@ -530,6 +541,7 @@ export async function selectPractice(
     pending.encrypted_tokens,
     env.XPM_TOKEN_KEY,
     pendingContext(pending.state_hash),
+    env.XPM_CATALOGUE_ONLY === 'true',
   );
   const encrypted = await encrypt(tokens, env.XPM_TOKEN_KEY, tokenContext(tenantId));
   try {
@@ -549,7 +561,7 @@ export async function selectPractice(
         selected.tenantName,
         selected.connectionId,
         encrypted,
-        JSON.stringify(verifiedScopes(tokens.scope)),
+        JSON.stringify(verifiedScopes(tokens.scope, env.XPM_CATALOGUE_ONLY === 'true')),
         pending.token_expires_at,
         now,
       ),
@@ -567,7 +579,7 @@ export async function selectPractice(
     tenantId,
     tenantName: selected.tenantName,
     tenantType: 'PRACTICEMANAGER',
-    readOnly: false,
+    readOnly: env.XPM_CATALOGUE_ONLY === 'true',
   };
 }
 
@@ -602,6 +614,7 @@ export async function accessToken(
     current.encrypted_tokens,
     env.XPM_TOKEN_KEY,
     tokenContext(current.tenant_id),
+    env.XPM_CATALOGUE_ONLY === 'true',
   );
   const result = (value: TokenSet, revision: number) => ({
     token: value.access_token,
@@ -609,7 +622,8 @@ export async function accessToken(
     connectionId: current.connection_id!,
     connectionRevision: current.connection_revision,
     tokenRevision: revision,
-    scopes: verifiedScopes(value.scope),
+    catalogueOnly: env.XPM_CATALOGUE_ONLY === 'true',
+    scopes: verifiedScopes(value.scope, env.XPM_CATALOGUE_ONLY === 'true'),
     scopeEvidence: value.scopeEvidence,
   });
   if (current.expires_at > now + 60_000) return result(tokens, current.token_revision);
@@ -643,7 +657,7 @@ export async function accessToken(
     )
       .bind(
         await encrypt(refreshed.tokens, env.XPM_TOKEN_KEY, tokenContext(current.tenant_id)),
-        JSON.stringify(verifiedScopes(refreshed.tokens.scope)),
+        JSON.stringify(verifiedScopes(refreshed.tokens.scope, env.XPM_CATALOGUE_ONLY === 'true')),
         refreshed.expiresAt,
         now,
         current.connection_revision,
@@ -707,10 +721,11 @@ export async function disconnect(env: XpmEnv, actor: XpmActor, now = Date.now())
 
 export async function status(env: XpmEnv, actor: XpmActor, now = Date.now()) {
   requireAdmin(actor);
+  const catalogueOnly = env.XPM_CATALOGUE_ONLY === 'true';
   const base = {
-    readOnly: false,
-    allowedScopes: [...XPM_SCOPES],
-    purpose: 'catalogue-and-reviewed-time',
+    readOnly: catalogueOnly,
+    allowedScopes: [...runtimeScopes(catalogueOnly)],
+    purpose: catalogueOnly ? 'catalogue-only' : 'catalogue-and-reviewed-time',
     automaticWrites: false,
   };
   if (env.XPM_ENABLED !== 'true')
@@ -722,13 +737,24 @@ export async function status(env: XpmEnv, actor: XpmActor, now = Date.now()) {
     configured = false;
   }
   const current = await connection(env);
+  function matchingScopes(json: string | null) {
+    try {
+      const parsed: unknown = JSON.parse(json ?? 'null');
+      if (!Array.isArray(parsed) || !parsed.every((scope) => typeof scope === 'string'))
+        return null;
+      return verifiedScopes(parsed.join(' '), catalogueOnly);
+    } catch {
+      return null;
+    }
+  }
+  const grant = matchingScopes(current?.scopes_json ?? null);
   const rows = await env.DB.prepare(
-    `SELECT pending_id,selection_expires_at,choices_json FROM xpm_oauth_states
+    `SELECT pending_id,selection_expires_at,choices_json,scopes_json FROM xpm_oauth_states
     WHERE actor_id=? AND actor_email=? AND selection_expires_at>? AND token_expires_at>?
       AND base_revision=(SELECT connection_revision FROM xpm_connection WHERE id=1) ORDER BY created_at DESC LIMIT 10`,
   )
     .bind(actor.id, actor.email, now, now)
-    .all<Pick<Pending, 'pending_id' | 'selection_expires_at' | 'choices_json'>>();
+    .all<Pick<Pending, 'pending_id' | 'selection_expires_at' | 'choices_json' | 'scopes_json'>>();
   return {
     ...base,
     enabled: true,
@@ -737,20 +763,22 @@ export async function status(env: XpmEnv, actor: XpmActor, now = Date.now()) {
     connection: current
       ? {
           connected: Boolean(current.connected),
-          reconnectRequired: Boolean(current.reconnect_required),
+          reconnectRequired: Boolean(current.reconnect_required || (current.connected && !grant)),
           tenantId: current.tenant_id,
           tenantName: current.tenant_name,
           connectionId: current.connection_id,
           tenantType: current.connected ? 'PRACTICEMANAGER' : null,
           revision: current.connection_revision,
-          grantedScopes: current.scopes_json ? JSON.parse(current.scopes_json) : [],
+          grantedScopes: grant ?? [],
           throttleUntil: current.throttle_until,
         }
       : null,
-    pending: rows.results.map((row) => ({
-      pendingId: row.pending_id,
-      expiresAt: row.selection_expires_at,
-      choices: JSON.parse(row.choices_json) as PracticeChoice[],
-    })),
+    pending: rows.results
+      .filter((row) => matchingScopes(row.scopes_json))
+      .map((row) => ({
+        pendingId: row.pending_id,
+        expiresAt: row.selection_expires_at,
+        choices: JSON.parse(row.choices_json) as PracticeChoice[],
+      })),
   };
 }

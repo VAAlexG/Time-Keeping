@@ -82,9 +82,12 @@ export interface ReconciliationItem {
   data: {
     name: string;
     clientCode?: string | null;
+    exportCode?: string | null;
     jobNumber?: string;
     clientName?: string;
   };
+  /** A fresh exact suggestion can be established separately before source cutover. */
+  reportLinkEligible?: boolean;
   category: ReconciliationCategory;
   reason: string;
   decision: { action: 'existing' | 'link' | 'create'; localId: string } | null;
@@ -108,11 +111,14 @@ export interface CatalogueReconciliation {
   unmappedLocalJobs: number;
 }
 
-export interface ReconcileCatalogueInput {
+export interface LinkClientsInput {
   planHash: string;
   expectedReviewRevision: number;
   expectedLocalRevision: number;
+  xpmUuids: string[];
+}
+
+export interface ReconcileCatalogueInput extends LinkClientsInput {
   kind: CatalogueKind;
   action: 'link' | 'create';
-  xpmUuids: string[];
 }

@@ -32,6 +32,7 @@
   },
   "observability": {
     "enabled": true,
+    "redact_query_string": true,
   },
   "vars": {
     "ALLOWED_EMAIL_DOMAIN": "versatileaccounting.com.au",
@@ -41,8 +42,12 @@
     "XERO_ENABLED": "false",
     "XPM_READ_ENABLED": "false",
     "XERO_REVIEWER_EMAILS": "suzieg@versatileaccounting.com.au",
-    "XPM_ENABLED": "false",
-    "XPM_CATALOGUE_ENABLED": "false",
+    "XPM_ENABLED": "true",
+    "XPM_CATALOGUE_ENABLED": "true",
+    "XPM_USE_REGISTERED_APP": "true",
+    "XPM_CATALOGUE_ONLY": "true",
+    "XPM_CONSENT_RESET_ENABLED": "false",
+    "XPM_REDIRECT_URI": "https://versatiletimekeeping.com.au/api/xpm/oauth/callback",
     "XPM_TIME_ENABLED": "false",
     "RUNNING_TIMER_ALERT_HOURS": "12",
     "LONG_ENTRY_ALERT_HOURS": "16",
