@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PilotAction, PilotData, PilotEntry } from '../server/xpm-groups/types';
 import { ApiError } from './api';
-import { formatDate, formatTime, localDate, toBrisbaneLocalInput } from './format';
+import { formatDate, formatTime, localDate, toBrisbaneLocalInput, todayBrisbane } from './format';
 import { GroupHours, TimeValues } from './XpmGroups';
 import { groupCsv, monthToDate, rangeError, type GroupRange } from './xpm-groups-report';
 import {
@@ -9,6 +9,7 @@ import {
   elapsed,
   manualProblem,
   pilotOptions,
+  pilotSample,
   pilotTeamCsv,
   pilotView,
   requestPilot,
@@ -593,7 +594,10 @@ function downloadPilot({ people, visible }: ReturnType<typeof pilotView>, range:
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function StaffHours({ people }: Pick<ReturnType<typeof pilotView>, 'people'>) {
+function StaffHours({
+  people,
+  preview,
+}: Pick<ReturnType<typeof pilotView>, 'people'> & { preview?: ReturnType<typeof pilotSample> }) {
   if (!people) return null;
   return (
     <section className="xp-staff" aria-label="Hours by staff member">
@@ -606,7 +610,9 @@ function StaffHours({ people }: Pick<ReturnType<typeof pilotView>, 'people'>) {
               {self && ' (you)'}
             </strong>
             <small>
-              {total.entryCount} completed {total.entryCount === 1 ? 'entry' : 'entries'}
+              {total.entryCount}{' '}
+              {preview && (!self || preview.includesSelf) ? 'sample' : 'completed'}{' '}
+              {total.entryCount === 1 ? 'entry' : 'entries'}
             </small>
           </div>
           <TimeValues time={total} pilot />
@@ -621,18 +627,50 @@ export function PilotResults({
   disabled,
   change,
   update,
-}: Controls & { update: (range: GroupRange) => void }) {
+  sampleDay,
+  initialSample = false,
+}: Controls & {
+  update: (range: GroupRange) => void;
+  sampleDay?: string;
+  initialSample?: boolean;
+}) {
   const [ledger, setLedger] = useState(false);
+  const [showSample, setShowSample] = useState(initialSample);
+  const openAtReport = useRef(initialSample);
+  const section = useRef<HTMLElement>(null);
+  const sample = useMemo(
+    () => (sampleDay ? pilotSample(data, sampleDay) : undefined),
+    [data, sampleDay],
+  );
+  const preview = showSample ? sample : undefined;
+  const peerName = data.team?.find((person) => !person.self)?.name;
+  useEffect(() => {
+    if (openAtReport.current) section.current?.scrollIntoView({ block: 'start' });
+  }, []);
   const [group, setGroup] = useState('');
   const [client, setClient] = useState('');
   const [staff, setStaff] = useState('');
   const [dates, setDates] = useState({ from: data.from, to: data.to });
-  const report = useMemo(() => pilotView(data, group, client, staff), [data, group, client, staff]);
+  const reportData = preview?.data ?? data;
+  const report = useMemo(
+    () => pilotView(reportData, group, client, staff),
+    [reportData, group, client, staff],
+  );
+  function toggleSample() {
+    setShowSample(!showSample);
+    setGroup('');
+    setClient('');
+    setStaff('');
+    const url = new URL(window.location.href);
+    if (showSample) url.searchParams.delete('pilotSample');
+    else url.searchParams.set('pilotSample', 'hours');
+    window.history.replaceState(null, '', url);
+  }
   const { groups, visible, people, missing } = report;
   const validation = rangeError(dates);
   const changed = dates.from !== data.from || dates.to !== data.to;
   return (
-    <section className="panel xpm-groups xp-results">
+    <section ref={section} className="panel xpm-groups xp-results">
       <div className="xp-row">
         <div className="xg-views" role="group" aria-label="Pilot results">
           <button type="button" aria-pressed={!ledger} onClick={() => setLedger(false)}>
@@ -642,7 +680,7 @@ export function PilotResults({
             My entries ({data.entries.length})
           </button>
         </div>
-        {!ledger && visible.length > 0 && (
+        {!ledger && !preview && visible.length > 0 && (
           <button
             type="button"
             className="button secondary compact"
@@ -663,6 +701,35 @@ export function PilotResults({
         </>
       ) : (
         <>
+          {sample && sampleDay && (
+            <div className={`xp-row xp-sample${preview ? ' is-preview' : ''}`}>
+              <div role="status">
+                <strong>{preview ? 'Sample report' : `Preview hours with ${peerName}`}</strong>
+                <p className="xp-note">
+                  {preview ? (
+                    <>
+                      {preview.includesSelf
+                        ? `All hours are examples for ${formatDate(sampleDay)}.`
+                        : `Your saved hours appear alongside sample hours for ${peerName} on ${formatDate(sampleDay)}.`}
+                      {!preview.inRange && ' The sample date is outside this report.'} Sample hours
+                      are never saved or exported.
+                    </>
+                  ) : (
+                    'Try the combined report without adding entries or changing access.'
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="button secondary compact"
+                disabled={disabled}
+                aria-pressed={!!preview}
+                onClick={toggleSample}
+              >
+                {preview ? 'Hide sample hours' : 'Show sample hours'}
+              </button>
+            </div>
+          )}
           {missing > 0 && (
             <p className="message warning">
               {missing} {missing === 1 ? 'client no longer belongs' : 'clients no longer belong'} to
@@ -750,12 +817,12 @@ export function PilotResults({
                 <>
                   {people && (
                     <>
-                      <StaffHours people={people} />
+                      <StaffHours people={people} preview={preview} />
                       <h3>{report.staffId ? 'Group hours' : 'Combined hours'}</h3>
                     </>
                   )}
                   <GroupHours pilot groups={visible} />
-                  {people && (
+                  {people && !preview && (
                     <p className="xp-note">
                       The CSV uses these filters and lists each client once per staff member.
                     </p>
@@ -784,14 +851,16 @@ export function PilotSharing({ team }: Pick<PilotData, 'team'>) {
   if (!others?.length) return null;
   return (
     <p className="xp-note">
-      You and <strong>{new Intl.ListFormat('en-AU').format(others)}</strong> can see each other’s
-      pilot clients and completed hours. Only you can see your notes and edit your entries. Select{' '}
-      <strong>Refresh pilot</strong> for the latest totals.
+      The report includes you and <strong>{new Intl.ListFormat('en-AU').format(others)}</strong>.
+      Signed-in team members can see each other’s pilot clients and completed hours. Only you can
+      see your notes and edit your entries. Select <strong>Refresh pilot</strong> for the latest
+      totals.
     </p>
   );
 }
 
-export default function XpmPilot({ csrf }: { csrf: string }) {
+export default function XpmPilot({ csrf, isAdmin = false }: { csrf: string; isAdmin?: boolean }) {
+  const [sampleDay] = useState(todayBrisbane);
   const { data, busy, needsRefresh, error, message, run } = usePilot(csrf);
   const [reset, setReset] = useState(0);
   const disabled = busy || needsRefresh || !csrf;
@@ -846,7 +915,14 @@ export default function XpmPilot({ csrf }: { csrf: string }) {
               Group directory synced {formatDate(new Date(controls.data.syncedAt).toISOString())}
             </span>
           </div>
-          <PilotResults {...controls} update={(range) => void run(range)} />
+          <PilotResults
+            {...controls}
+            update={(range) => void run(range)}
+            sampleDay={isAdmin ? sampleDay : undefined}
+            initialSample={
+              isAdmin && new URLSearchParams(window.location.search).get('pilotSample') === 'hours'
+            }
+          />
           <footer className="xp-row">
             <span>Resetting clears only your pilot clients, entries and running timer.</span>
             <PilotRemoval

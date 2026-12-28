@@ -4479,6 +4479,7 @@ export default function App() {
               onClick={() => {
                 if (item === 'pilot' || view === 'pilot') {
                   const url = new URL(window.location.href);
+                  if (item !== 'pilot') url.searchParams.delete('pilotSample');
                   if (item === 'pilot') url.searchParams.set('setup', 'xpm-pilot');
                   else if (item === 'groups') url.searchParams.set('setup', 'xpm-groups');
                   else if (item === 'xpm') url.searchParams.set('setup', 'xpm-runtime');
@@ -4519,7 +4520,7 @@ export default function App() {
           <AmendmentWindowBanner window={amendmentWindow} onAddTime={openAmendmentNew} />
         )}
         {view === 'pilot' && user.canUsePilot && !setupOnly ? (
-          <XpmPilot csrf={csrf} />
+          <XpmPilot csrf={csrf} isAdmin={user.role === 'admin'} />
         ) : view === 'groups' && user.canViewGroups && !setupOnly ? (
           <XpmGroups csrf={csrf} isAdmin={user.role === 'admin'} showPilot={user.canUsePilot} />
         ) : view === 'xpm' && user.role === 'admin' ? (

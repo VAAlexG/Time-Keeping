@@ -29,6 +29,14 @@ Each person has up to 250 entries. Manual durations can be 1–1,440 minutes. Yo
 
 The pilot reads the saved group snapshot. Opening, recording and reporting in the pilot require no Xero requests. They cannot stage links, submit time, close a period, bill, send emails or promote pilot entries. The normal reports and timesheets remain separate. The pilot intentionally bypasses job selection. Validate real classifications and delivery separately before a production rollout.
 
+### Preview a combined report
+
+An administrator can choose **Show sample hours** in **Pilot group report**, or open `/?setup=xpm-pilot&pilotSample=hours`. The preview is available for a two-person team while the other person has no selected clients in the saved directory. It grants no sign-in access.
+
+With an empty pilot, the report uses two active clients from one group where possible. It shows 1h 30m for you and 2h for your colleague, including 45m of combined non-billable time. Select your own clients to preview them instead. Once you have an entry, your row uses your saved totals for the period. The other row uses example hours dated to the Brisbane day when the pilot opened. Filtering the dates can exclude those hours.
+
+The preview runs in the browser. It never adds entries or selections. CSV downloads are unavailable during preview. Choose **Hide sample hours** to see saved totals and export them.
+
 ### Access and privacy
 
 Use a private Worker variable `XPM_PILOT_TEAM` containing two distinct email addresses and display names. For example, `[{"email":"owner@example.test","name":"Owner"},{"email":"member@example.test","name":"Colleague"}]`. Keep the real roster outside the repository. Keep the existing administrator list unchanged. Grant the two accounts access only to the private test hostname. Verify the employee can only use the session and pilot endpoints before admitting them at Cloudflare Access. Remove the employee's Access permission before rolling back to a version without this restriction.

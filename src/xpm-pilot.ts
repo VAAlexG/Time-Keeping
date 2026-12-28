@@ -74,6 +74,47 @@ function addTime(total: GroupTime, time: GroupTime) {
   total.nonBillableMs += time.nonBillableMs;
 }
 
+// This copy is for pilotView only. The ledger, recorder and exports always use saved data.
+export function pilotSample(data: PilotData, day: string) {
+  const { team } = data;
+  const peer = team?.find((person) => !person.self);
+  const owner = team?.find((person) => person.self);
+  if (team?.length !== 2 || !peer || !owner || peer.clients.length) return;
+
+  const active = data.groups.map((group) => [
+    ...new Set(group.clients.filter((c) => c.active).map((c) => c.uuid)),
+  ]);
+  const members = new Set(active.flat());
+  const selected = data.selected.filter((c) => c.active && members.has(c.uuid)).map((c) => c.uuid);
+  // Prefer clients with recorded hours, then other selections. Start an empty pilot
+  // with two members of the same group, including practices that have only one.
+  const recorded = new Set(owner.clients.filter((c) => c.time.entryCount).map((c) => c.uuid));
+  const ids = selected.length
+    ? selected.sort((a, b) => Number(recorded.has(b)) - Number(recorded.has(a)))
+    : (active.find((group) => group.length >= 2) ?? active.find((group) => group.length));
+  if (!ids?.length) return;
+
+  const inRange = day >= data.from && day <= data.to;
+  const includesSelf = data.entries.length === 0 && recorded.size === 0;
+  const preview = team.map((person) => {
+    if (person.self && !includesSelf) return person;
+    const minutes = person.self ? [75, 15] : [90, 30];
+    const totals = new Map(person.clients.map(({ uuid }) => [uuid, zero(uuid)]));
+    for (const [index, duration] of minutes.entries()) {
+      const uuid = ids[index] ?? ids[0];
+      const time = totals.get(uuid) ?? zero(uuid);
+      if (inRange) {
+        time.entryCount++;
+        if (index === 0) time.billableMs += duration * 60_000;
+        else time.nonBillableMs += duration * 60_000;
+      }
+      totals.set(uuid, time);
+    }
+    return { ...person, clients: Array.from(totals, ([uuid, time]) => ({ uuid, time })) };
+  });
+  return { data: { ...data, team: preview }, includesSelf, inRange };
+}
+
 // Group membership can overlap. Build one row per person and distinct client, then
 // put the combined client total back on each membership for GroupHours.
 export function pilotView(data: PilotData, group = '', client = '', staff = '') {

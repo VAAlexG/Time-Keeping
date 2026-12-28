@@ -192,6 +192,25 @@
 .xp-results .xp-note {
   margin-top: 14px;
 }
+.xp-results {
+  scroll-margin-top: 88px;
+}
+.xp-sample {
+  margin-top: 16px;
+  padding: 14px 16px;
+  background: var(--xg-soft);
+  border-left: 3px solid var(--line);
+}
+.xp-sample.is-preview {
+  border-color: var(--gold);
+  background: #fff7df;
+}
+.xp-sample > div {
+  flex: 1 1 340px;
+}
+.xp-sample .xp-note {
+  margin-top: 3px;
+}
 .xp-staff {
   margin: 24px 0;
 }

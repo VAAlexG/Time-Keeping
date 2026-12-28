@@ -78,6 +78,56 @@ const shared: PilotData = { ...data, team };
 afterEach(() => vi.unstubAllGlobals());
 
 describe('shared pilot hours', () => {
+  it('labels preview hours, keeps the ledger separate and never offers an export for examples', () => {
+    const empty: PilotData = {
+      ...data,
+      selected: [],
+      entries: [],
+      team: team.map((person) => ({ ...person, clients: [] })),
+    };
+    const render = (view: PilotData, sampleDay?: string, initialSample = true) =>
+      renderToStaticMarkup(
+        createElement(PilotResults, {
+          ...controls,
+          data: view,
+          update: () => undefined,
+          sampleDay,
+          initialSample,
+        }),
+      );
+    const example = render(empty, data.to);
+    for (const text of [
+      'Sample report',
+      'Hide sample hours',
+      'All hours are examples',
+      '2 sample entries',
+      '1h 30m',
+      '2h 00m',
+      '3h 30m',
+      '2h 45m',
+      '0h 45m',
+      'My entries (0)',
+    ])
+      expect(example).toContain(text);
+    expect(example).not.toContain('Download staff CSV');
+    expect(render(empty)).not.toContain('Sample report');
+    expect(render(empty, data.to, false)).toContain('Show sample hours');
+    expect(render(empty, data.to, false)).not.toContain('3h 30m');
+    expect(render(empty, '2026-12-18')).toContain('outside this report');
+    const mixed = render(
+      { ...data, team: empty.team!.map((p) => (p.self ? team[0] : p)) },
+      data.to,
+    );
+    expect(mixed).toContain('Your saved hours appear alongside sample hours for Morgan');
+    expect(mixed).toContain('1 completed entry');
+    expect(mixed).toContain('2h 30m');
+    expect(mixed).not.toContain('Download staff CSV');
+    expect(mixed).not.toContain(entry.note);
+    const saved = render(shared, data.to);
+    expect(saved).not.toContain('Sample report');
+    expect(saved).toContain('Download staff CSV');
+  });
+
   it('shows staff totals and counts each client once across all memberships', () => {
     const original = structuredClone(shared);
     const report = pilotView(shared);
