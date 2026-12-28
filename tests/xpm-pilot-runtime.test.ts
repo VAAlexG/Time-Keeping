@@ -159,7 +159,8 @@ describe('private pilot route boundaries', () => {
   it('requires an administrator and CSRF for changes, even when reports are available', async () => {
     expect(await session()).toBe(true);
     for (const email of [viewer, 'employee@example.test']) {
-      expect(await session({ email })).toBe(false);
+      expect((await call(undefined, { email, path: '/api/session' })).status).toBe(403);
+      expect((await call(undefined, { email, path: '/api/dashboard' })).status).toBe(403);
       expect((await call(undefined, { email })).status).toBe(403);
       await rejected(request(0, select()), 403, { email });
     }
@@ -239,6 +240,7 @@ describe('isolated pilot selection and entries', () => {
     expect(result.entries).toContainEqual({
       id: expect.any(String),
       clientUuid: first,
+      source: 'manual',
       startAt: Date.parse('2026-12-15T13:45:00Z'),
       endAt: Date.parse('2026-12-15T14:15:00Z'),
       billable: true,
@@ -315,6 +317,7 @@ describe('isolated pilot selection and entries', () => {
       {
         id: expect.any(String),
         clientUuid: first,
+        source: 'timer',
         startAt: now,
         endAt: null,
         billable: false,

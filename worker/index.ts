@@ -83,7 +83,7 @@ import { xpmTimeRoutes } from './xpm-time-routes';
 import { getXpmCatalogueSelection } from '../server/xpm-catalogue/selection';
 import { catalogueSource, requireLegacyCatalogueSource } from '../server/xpm-catalogue/source';
 import { prepareCatalogueClassification } from '../server/xpm/classification';
-import { pilotEnabled, runPilot } from '../server/xpm-groups/pilot';
+import { pilotEnabled, pilotTeam, restrictToPilot, runPilot } from '../server/xpm-groups/pilot';
 import { groupOptions, groupsEnabled, readGroups, syncGroups } from '../server/xpm-groups/runtime';
 import { XpmProblem } from '../server/xpm/types';
 import {
@@ -535,12 +535,28 @@ export function createApp(
         { error: 'This Microsoft account is not permitted to use Timekeeper.' },
         403,
       );
+    const role = isAdminEmail(identity.email, context.env.ADMIN_EMAILS) ? 'admin' : 'employee';
+    if (restrictToPilot(context.env, context.req.url, role)) {
+      const route = `${context.req.method} ${context.req.path}`;
+      if (
+        options.xpmReadOnly ||
+        !pilotEnabled(context.env, context.req.url) ||
+        !pilotTeam(context.env, identity.email) ||
+        !['GET /api/session', 'GET /api/xpm-groups/pilot', 'POST /api/xpm-groups/pilot'].includes(
+          route,
+        )
+      )
+        return context.json(
+          { error: 'This account cannot use that part of the private test app.' },
+          403,
+        );
+    }
     const actor = await new D1TimeStore(context.env.DB).upsertUser({
       accessSubject: identity.subject,
       entraObjectId: identity.entraObjectId,
       email: identity.email,
       displayName: identity.displayName,
-      role: isAdminEmail(identity.email, context.env.ADMIN_EMAILS) ? 'admin' : 'employee',
+      role,
     });
     context.set('actor', actor);
     if (!['GET', 'HEAD', 'OPTIONS'].includes(context.req.method) && !validCsrf(context))
@@ -609,6 +625,8 @@ export function createApp(
   });
   app.get('/api/session', (context) => {
     const actor = context.get('actor');
+    const pilotOnly = restrictToPilot(context.env, context.req.url, actor.role);
+    const standard = !pilotOnly && !options.xpmReadOnly;
     return context.json({
       authenticated: true,
       deploymentMode: options.xpmReadOnly ? 'xpm-read-test' : 'standard',
@@ -618,15 +636,15 @@ export function createApp(
         email: actor.email,
         displayName: actor.displayName,
         role: actor.role,
+        pilotOnly,
         canUsePilot:
           !options.xpmReadOnly &&
-          actor.role === 'admin' &&
+          (actor.role === 'admin' || pilotOnly) &&
           pilotEnabled(context.env, context.req.url),
-        canViewGroups:
-          !options.xpmReadOnly && groupsEnabled(context.env) && canViewReports(actor, context.env),
-        canViewReports: !options.xpmReadOnly && canViewReports(actor, context.env),
-        canManageSchedule: !options.xpmReadOnly && canManageSchedule(actor),
-        canReviewBilling: !options.xpmReadOnly && canReviewBilling(actor, context.env),
+        canViewGroups: standard && groupsEnabled(context.env) && canViewReports(actor, context.env),
+        canViewReports: standard && canViewReports(actor, context.env),
+        canManageSchedule: standard && canManageSchedule(actor),
+        canReviewBilling: standard && canReviewBilling(actor, context.env),
       },
       logoutUrl: '/cdn-cgi/access/logout',
     });

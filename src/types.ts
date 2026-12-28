@@ -159,6 +159,7 @@ export interface SignedInUser {
   canViewReports: boolean;
   canViewGroups?: boolean;
   canUsePilot?: boolean;
+  pilotOnly?: boolean;
   canManageSchedule: boolean;
   canReviewBilling: boolean;
 }

@@ -1,7 +1,13 @@
-import type { PilotAction, PilotData, PilotEntry, PilotRequest } from '../server/xpm-groups/types';
+import type {
+  GroupTime,
+  PilotAction,
+  PilotData,
+  PilotEntry,
+  PilotRequest,
+} from '../server/xpm-groups/types';
 import { api } from './api';
 import { toBrisbaneLocalInput, todayBrisbane } from './format';
-import { matchingGroups, matchesName, type GroupRange } from './xpm-groups-report';
+import { cell, matchingGroups, matchesName, type GroupRange } from './xpm-groups-report';
 
 type Change = { current: PilotData; action: PilotAction; csrf: string };
 
@@ -25,11 +31,19 @@ const byName = (a: { name: string }, b: { name: string }) => collator.compare(a.
 
 // A client in several groups has just one selection and one pilot timesheet.
 export function pilotOptions(groups: PilotData['groups'], groupId: string, search: string) {
+  return distinctClients(matchingGroups(groups, groupId, search), search, true);
+}
+
+function distinctClients(groups: PilotData['groups'], search: string, activeOnly: boolean) {
   const clients = new Map<string, { uuid: string; name: string; groups: string[] }>();
-  for (const group of matchingGroups(groups, groupId, search)) {
+  for (const group of groups) {
     const wholeGroup = !search.trim() || matchesName(group.name, search);
     for (const member of group.clients) {
-      if (member.active !== true || (!wholeGroup && !matchesName(member.name, search))) continue;
+      if (
+        (activeOnly && member.active !== true) ||
+        (!wholeGroup && !matchesName(member.name, search))
+      )
+        continue;
       const existing = clients.get(member.uuid);
       if (existing) existing.groups.push(group.name);
       else clients.set(member.uuid, { uuid: member.uuid, name: member.name, groups: [group.name] });
@@ -38,8 +52,9 @@ export function pilotOptions(groups: PilotData['groups'], groupId: string, searc
   return [...clients.values()].sort(byName);
 }
 
-export function pilotGroups({ selected, groups }: PilotData) {
-  const ids = new Set(selected.map((client) => client.uuid));
+export function pilotGroups({ selected, groups, team }: PilotData) {
+  const clients = team?.flatMap((person) => person.clients) ?? selected;
+  const ids = new Set(clients.map((client) => client.uuid));
   return groups
     .map((group) => ({
       ...group,
@@ -47,6 +62,94 @@ export function pilotGroups({ selected, groups }: PilotData) {
     }))
     .filter((group) => group.clients.length)
     .sort(byName);
+}
+
+function zero(localId: string): GroupTime {
+  return { localId, entryCount: 0, billableMs: 0, nonBillableMs: 0 };
+}
+
+function addTime(total: GroupTime, time: GroupTime) {
+  total.entryCount += time.entryCount;
+  total.billableMs += time.billableMs;
+  total.nonBillableMs += time.nonBillableMs;
+}
+
+// Group membership can overlap. Build one row per person and distinct client, then
+// put the combined client total back on each membership for GroupHours.
+export function pilotView(data: PilotData, group = '', client = '', staff = '') {
+  const groups = pilotGroups(data);
+  const groupId = groups.some((g) => g.uuid === group) ? group : '';
+  const scoped = matchingGroups(groups, groupId, '');
+  const options = distinctClients(scoped, '', false);
+  const clientId = options.some((c) => c.uuid === client) ? client : '';
+  const staffId = data.team?.some((p) => p.staffId === staff) ? staff : '';
+  const included = options.filter((c) => !clientId || c.uuid === clientId);
+  const combined = new Map(included.map((c) => [c.uuid, zero(c.uuid)]));
+  const people = data.team
+    ?.filter((p) => !staffId || p.staffId === staffId)
+    .map((person) => {
+      const times = new Map(person.clients.map((c) => [c.uuid, c.time]));
+      const total = zero(person.staffId);
+      const rows = included.map((c) => {
+        const time = times.get(c.uuid) ?? zero(c.uuid);
+        addTime(total, time);
+        addTime(combined.get(c.uuid)!, time);
+        return { ...c, time };
+      });
+      return { staffId: person.staffId, name: person.name, self: person.self, total, rows };
+    });
+  const visible = scoped
+    .map((g) => ({
+      ...g,
+      clients: g.clients
+        .filter((c) => combined.has(c.uuid))
+        .map((c) => ({
+          ...c,
+          time: people ? combined.get(c.uuid)! : c.time,
+        })),
+    }))
+    .filter((g) => g.clients.length);
+  const members = new Set(groups.flatMap((g) => g.clients.map((c) => c.uuid)));
+  const missing = data.selected.filter((c) => !members.has(c.uuid)).length;
+  return { groups, options, groupId, clientId, staffId, visible, people, missing };
+}
+
+export function pilotTeamCsv(
+  people: NonNullable<ReturnType<typeof pilotView>['people']>,
+  { from, to }: GroupRange,
+) {
+  const hours = (ms: number) => (ms / 3_600_000).toFixed(7);
+  const rows: (number | string)[][] = [
+    [
+      'Staff member',
+      'Client',
+      'XPM client ID',
+      'Groups in report',
+      'From (Brisbane)',
+      'To (Brisbane)',
+      'Completed entries',
+      'Pilot hours',
+      'Billable hours',
+      'Non-billable hours',
+    ],
+  ];
+  for (const person of people) {
+    for (const { name, uuid, groups, time } of person.rows) {
+      rows.push([
+        person.name,
+        name,
+        uuid,
+        groups.join(' · '),
+        from,
+        to,
+        time.entryCount,
+        hours(time.billableMs + time.nonBillableMs),
+        hours(time.billableMs),
+        hours(time.nonBillableMs),
+      ]);
+    }
+  }
+  return rows.map((row) => row.map(cell).join(',')).join('\r\n') + '\r\n';
 }
 
 // Prefer the next free half-hour during a simulated day, including when entering several clients.
@@ -61,16 +164,32 @@ export function suggestedStart(entries: PilotEntry[], date = todayBrisbane()) {
   return toBrisbaneLocalInput(new Date(start).toISOString());
 }
 
-export function manualProblem(entries: PilotEntry[], startLocal: string, minutes: number) {
+export function manualProblem(
+  entries: PilotEntry[],
+  startLocal: string,
+  minutes: number,
+  editingId?: string,
+) {
   const start = Date.parse(`${startLocal}:00+10:00`);
   if (!Number.isFinite(start) || toBrisbaneLocalInput(new Date(start).toISOString()) !== startLocal)
     return 'Choose a valid date and start time in Brisbane.';
   if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440)
     return 'Enter 1 to 1,440 whole minutes.';
   const end = start + minutes * 60_000;
-  if (entries.some((entry) => start < (entry.endAt ?? Infinity) && end > entry.startAt))
+  if (
+    entries.some(
+      (entry) => entry.id !== editingId && start < (entry.endAt ?? Infinity) && end > entry.startAt,
+    )
+  )
     return 'That time overlaps another pilot entry. Choose a different start or duration.';
   return '';
+}
+
+// Original pilot entries predate source tracking. Never round a timer down to whole minutes.
+export function editableMinutes(entry: PilotEntry) {
+  if (entry.source === 'timer' || entry.endAt === null || entry.startAt % 60_000 !== 0) return null;
+  const minutes = (entry.endAt - entry.startAt) / 60_000;
+  return Number.isInteger(minutes) && minutes >= 1 && minutes <= 1440 ? minutes : null;
 }
 
 export function elapsed(ms: number) {

@@ -8,6 +8,21 @@ export function pilotReport(
   entries: PilotEntry[],
   range: { from: string; to: string },
 ): ClientGroup[] {
+  const totals = pilotTimes(clientUuids, entries, range);
+  return groups.map((group) => ({
+    ...group,
+    clients: group.clients.map((client) => ({
+      ...client,
+      time: totals.get(client.uuid) ?? null,
+    })),
+  }));
+}
+
+export function pilotTimes(
+  clientUuids: string[],
+  entries: PilotEntry[],
+  range: { from: string; to: string },
+) {
   const { startMs, endMs } = reportRange(range);
   const totals = new Map<string, GroupTime>();
   for (const uuid of clientUuids)
@@ -22,12 +37,5 @@ export function pilotReport(
     if (entry.billable) time.billableMs += duration;
     else time.nonBillableMs += duration;
   }
-
-  return groups.map((group) => ({
-    ...group,
-    clients: group.clients.map((client) => ({
-      ...client,
-      time: totals.get(client.uuid) ?? null,
-    })),
-  }));
+  return totals;
 }

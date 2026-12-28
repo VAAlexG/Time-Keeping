@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { parseLocalDateTime, toLocalInput } from '../time';
 import { requireAdmin, type XpmActor, type XpmEnv, XpmProblem } from '../xpm/types';
-import { pilotReport } from './pilot-report';
+import { pilotReport, pilotTimes } from './pilot-report';
 import { reportRange } from './report';
 import type {
   ClientGroup,
@@ -32,6 +32,46 @@ export function pilotEnabled(env: XpmEnv, url: string) {
   );
 }
 
+const rosterSchema = z
+  .array(
+    z.strictObject({
+      email: z.string().trim().toLowerCase().email(),
+      name: z.string().trim().min(1).max(64),
+    }),
+  )
+  .length(2);
+
+// A fixed private roster, never an administrator-supplied request parameter.
+// An invalid setting cannot enable team access or share an administrator's data.
+export function pilotTeam(env: XpmEnv, email: string) {
+  if (!env.XPM_PILOT_TEAM) return;
+  try {
+    const roster = rosterSchema.parse(JSON.parse(env.XPM_PILOT_TEAM));
+    if (
+      roster[0].email === roster[1].email ||
+      roster[0].name.toLowerCase() === roster[1].name.toLowerCase()
+    )
+      return;
+    const team = roster.map((person, i) => ({
+      ...person,
+      staffId: `staff-${i + 1}`,
+      self: person.email === email.trim().toLowerCase(),
+    }));
+    if (team.some((person) => person.self)) return team;
+  } catch {
+    return;
+  }
+}
+
+export function restrictToPilot(env: XpmEnv, url: string, role: string) {
+  // Removing or breaking the roster must never grant normal employee access.
+  return (
+    role !== 'admin' &&
+    (new URL(url).origin === TEST_ORIGIN ||
+      env.XPM_REDIRECT_URI === TEST_ORIGIN + '/api/xpm/oauth/callback')
+  );
+}
+
 const revision = z.number().int().nonnegative();
 const versions = {
   expectedRevision: revision,
@@ -47,17 +87,25 @@ const entryFields = {
   note: z.string().max(MAX_NOTE).trim(),
   billable: z.boolean(),
 };
+const manualFields = {
+  ...entryFields,
+  startLocal: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/),
+  durationMinutes: z.number().int().min(1).max(1440),
+};
+const entryId = z.string().uuid();
 const requestSchema = z.discriminatedUnion('action', [
   z.strictObject({ ...versions, action: z.enum(['select', 'deselect']), clientUuid }),
+  z.strictObject({ ...versions, action: z.literal('manual'), ...manualFields }),
+  z.strictObject({ ...versions, action: z.literal('edit'), entryId, ...manualFields }),
   z.strictObject({
     ...versions,
-    action: z.literal('manual'),
-    ...entryFields,
-    startLocal: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/),
-    durationMinutes: z.number().int().min(1).max(1440),
+    action: z.literal('annotate'),
+    entryId,
+    note: entryFields.note,
+    billable: entryFields.billable,
   }),
   z.strictObject({ ...versions, action: z.literal('start'), ...entryFields }),
-  z.strictObject({ ...versions, action: z.enum(['stop', 'delete']), entryId: z.string().uuid() }),
+  z.strictObject({ ...versions, action: z.enum(['stop', 'delete']), entryId }),
   z.strictObject({ ...versions, action: z.literal('reset'), confirm: z.literal(true) }),
 ]);
 
@@ -71,6 +119,8 @@ type Directory = {
   revision: number;
   selected_json: string | null;
   entries_json: string | null;
+  peer_selected: string | null;
+  peer_entries: string | null;
 };
 type Selection = Pick<GroupMember, 'uuid' | 'name'>;
 interface Session {
@@ -140,36 +190,63 @@ function change(
       const timer = entries.find((item) => item.id === input.entryId && item.endAt === null);
       if (!timer) conflict('This pilot timer is no longer running.');
       if (now <= timer.startAt) conflict('The timer has not advanced yet. Refresh and try again.');
+      timer.source = 'timer';
       timer.endAt = now;
       break;
     }
+    case 'annotate': {
+      const entry = entries.find((item) => item.id === input.entryId);
+      if (!entry || entry.endAt === null) conflict('This completed pilot entry is unavailable.');
+      entry.note = input.note;
+      entry.billable = input.billable;
+      break;
+    }
+    case 'edit':
     case 'manual':
     case 'start': {
+      const existing =
+        input.action === 'edit' ? entries.find((item) => item.id === input.entryId) : undefined;
+      if (
+        input.action === 'edit' &&
+        (!existing ||
+          existing.endAt === null ||
+          existing.source === 'timer' ||
+          existing.startAt % 60_000 !== 0 ||
+          existing.endAt % 60_000 !== 0 ||
+          existing.endAt - existing.startAt > 1440 * 60_000)
+      )
+        conflict('Choose a completed manual entry to change its time.');
       if (
         !members.get(input.clientUuid)?.active ||
         !selected.some((item) => item.uuid === input.clientUuid)
       )
         conflict('Choose an active client in your pilot.');
-      if (entries.length >= MAX_ENTRIES)
+      if (!existing && entries.length >= MAX_ENTRIES)
         conflict('The pilot holds up to 250 entries. Remove an entry before adding more.');
-      const startAt = input.action === 'manual' ? dateMillis(input.startLocal) : now;
-      const endAt = input.action === 'manual' ? startAt + input.durationMinutes * 60_000 : null;
+      const startAt = input.action === 'start' ? now : dateMillis(input.startLocal);
+      const endAt = input.action === 'start' ? null : startAt + input.durationMinutes * 60_000;
       if (
         entries.some(
-          (item) => item.startAt < (endAt ?? Infinity) && (item.endAt ?? Infinity) > startAt,
+          (item) =>
+            item !== existing &&
+            item.startAt < (endAt ?? Infinity) &&
+            (item.endAt ?? Infinity) > startAt,
         )
       )
         conflict(
           'This time overlaps another pilot entry or timer. Choose a different time or stop your timer.',
         );
-      entries.unshift({
-        id: crypto.randomUUID(),
+      const updated: PilotEntry = {
+        id: existing?.id ?? crypto.randomUUID(),
+        source: input.action === 'start' ? 'timer' : 'manual',
         clientUuid: input.clientUuid,
         startAt,
         endAt,
         billable: input.billable,
         note: input.note,
-      });
+      };
+      if (existing) Object.assign(existing, updated);
+      else entries.unshift(updated);
       break;
     }
   }
@@ -224,7 +301,8 @@ export async function runPilot(
 ): Promise<PilotData> {
   if (!pilotEnabled(env, url))
     throw new XpmProblem('PILOT_DISABLED', 'Pilot mode is unavailable here.', 404);
-  requireAdmin(actor);
+  const team = pilotTeam(env, actor.email);
+  if (!team) requireAdmin(actor);
   reportRange(range);
   let input: PilotRequest | undefined;
   if (mutation) {
@@ -239,12 +317,16 @@ export async function runPilot(
   }
   const state = await env.DB.prepare(
     `SELECT x.tenant_id,x.connection_id,x.connection_revision,s.revision AS directory_revision,
-       s.synced_at,s.groups_json,COALESCE(p.revision,0) AS revision,p.selected_json,p.entries_json
+       s.synced_at,s.groups_json,COALESCE(p.revision,0) AS revision,p.selected_json,p.entries_json,
+       peer.selected_json AS peer_selected,peer.entries_json AS peer_entries
      FROM xpm_connection x JOIN xpm_client_groups s ON ${match}
      LEFT JOIN xpm_group_pilots p ON p.actor_id=? AND p.tenant_id=x.tenant_id
-       AND p.connection_id=x.connection_id AND p.connection_revision=x.connection_revision`,
+       AND p.connection_id=x.connection_id AND p.connection_revision=x.connection_revision
+     LEFT JOIN users u ON u.email=? COLLATE NOCASE AND u.id<>?
+     LEFT JOIN xpm_group_pilots peer ON peer.actor_id=u.id AND peer.tenant_id=x.tenant_id
+       AND peer.connection_id=x.connection_id AND peer.connection_revision=x.connection_revision`,
   )
-    .bind(actor.id)
+    .bind(actor.id, team?.find((person) => !person.self)?.email ?? null, actor.id)
     .first<Directory>();
   if (!state)
     conflict('Pilot mode needs a saved client group directory for the connected practice.');
@@ -280,6 +362,24 @@ export async function runPilot(
       active: members.get(item.uuid)?.active === true,
     })),
     entries: session.entries,
+    // Never spread the roster or another person's entries into a response.
+    team: team?.map(({ staffId, name, self }) => {
+      const selected: Selection[] = self
+        ? session.selected
+        : JSON.parse(state.peer_selected ?? '[]');
+      const entries: PilotEntry[] = self ? session.entries : JSON.parse(state.peer_entries ?? '[]');
+      const totals = pilotTimes(
+        selected.map((item) => item.uuid).filter((uuid) => members.has(uuid)),
+        entries,
+        range,
+      );
+      return {
+        staffId,
+        name,
+        self,
+        clients: Array.from(totals, ([uuid, time]) => ({ uuid, time })),
+      };
+    }),
     groups: pilotReport(
       groups,
       session.selected.map((item) => item.uuid),

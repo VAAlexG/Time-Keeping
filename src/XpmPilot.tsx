@@ -2,20 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PilotAction, PilotData, PilotEntry } from '../server/xpm-groups/types';
 import { ApiError } from './api';
 import { formatDate, formatTime, localDate, toBrisbaneLocalInput } from './format';
-import { GroupHours } from './XpmGroups';
+import { GroupHours, TimeValues } from './XpmGroups';
+import { groupCsv, monthToDate, rangeError, type GroupRange } from './xpm-groups-report';
 import {
-  groupCsv,
-  groupTotals,
-  matchingGroups,
-  monthToDate,
-  rangeError,
-  type GroupRange,
-} from './xpm-groups-report';
-import {
+  editableMinutes,
   elapsed,
   manualProblem,
-  pilotGroups,
   pilotOptions,
+  pilotTeamCsv,
+  pilotView,
   requestPilot,
   suggestedStart,
 } from './xpm-pilot';
@@ -31,6 +26,8 @@ const notices: Record<PilotAction['action'], string> = {
   select: 'Client added to your pilot.',
   deselect: 'Client removed from your pilot.',
   manual: 'Pilot entry saved.',
+  edit: 'Pilot entry updated.',
+  annotate: 'Pilot entry updated.',
   start: 'Pilot timer started.',
   stop: 'Pilot timer stopped and saved.',
   delete: 'Pilot entry deleted.',
@@ -60,12 +57,12 @@ function usePilot(csrf: string) {
         if (edit) {
           const { action } = edit;
           const outside =
-            action.action === 'manual' &&
+            (action.action === 'manual' || action.action === 'edit') &&
             (action.startLocal.slice(0, 10) < range.from ||
               action.startLocal.slice(0, 10) > range.to);
           setMessage(
             notices[action.action] +
-              (outside ? ' The start date is outside your current report. See All entries.' : ''),
+              (outside ? ' The start date is outside your current report. See My entries.' : ''),
           );
         }
         return next;
@@ -256,171 +253,218 @@ function RunningTimer({ entry, data, disabled, change }: Controls & { entry: Pil
   );
 }
 
-export function PilotRecorder({ data, disabled, change }: Controls) {
+type Editing = { entry: PilotEntry; close: () => void };
+
+export function PilotEntryForm({
+  data,
+  disabled,
+  change,
+  editing,
+}: Controls & { editing?: Editing }) {
+  const entry = editing?.entry;
+  const duration = entry && editableMinutes(entry);
+  const annotation =
+    !!entry &&
+    (duration === null || !data.selected.some((c) => c.uuid === entry.clientUuid && c.active));
   const [manual, setManual] = useState(true);
-  const [chosen, setChosen] = useState(() => data.selected.find((c) => c.active)?.uuid ?? '');
-  const [billable, setBillable] = useState(true);
-  const [note, setNote] = useState('');
-  const [start, setStart] = useState(() => suggestedStart(data.entries));
+  const [chosen, setChosen] = useState(
+    () => entry?.clientUuid ?? data.selected.find((c) => c.active)?.uuid ?? '',
+  );
+  const [billable, setBillable] = useState(entry?.billable ?? true);
+  const [note, setNote] = useState(entry?.note ?? '');
+  const [start, setStart] = useState(() =>
+    entry
+      ? toBrisbaneLocalInput(new Date(entry.startAt).toISOString())
+      : suggestedStart(data.entries),
+  );
   const [date, clock] = start.split('T');
-  const [minutes, setMinutes] = useState('30');
+  const [minutes, setMinutes] = useState(String(duration ?? 30));
   const active = data.selected.filter((client) => client.active);
   const clientUuid = chosen
     ? active.some((c) => c.uuid === chosen)
       ? chosen
       : ''
     : active[0]?.uuid;
-  const running = data.entries.find((entry) => entry.endAt === null);
-  const problem = manual
-    ? manualProblem(data.entries, start, Number(minutes))
-    : data.entries.some((entry) => entry.endAt !== null && entry.endAt > Date.now())
-      ? 'A future pilot entry overlaps this timer. Remove it in All entries, or refresh after it ends.'
-      : '';
-  const blocked = disabled || !clientUuid || data.entries.length >= 250;
+  const problem = annotation
+    ? ''
+    : manual
+      ? manualProblem(data.entries, start, Number(minutes), entry?.id)
+      : data.entries.some((entry) => entry.endAt !== null && entry.endAt > Date.now())
+        ? 'A future pilot entry overlaps this timer. Edit it in My entries, or refresh after it ends.'
+        : '';
+  const full = !entry && data.entries.length >= 250;
+  const blocked = disabled || full || (!annotation && !active.length);
+  return (
+    <form
+      className={editing ? 'xp-edit' : undefined}
+      aria-label={editing ? 'Edit my pilot entry' : 'Record pilot time'}
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (blocked || problem) return;
+        const details = { billable, note: note.trim() };
+        if (editing && annotation) {
+          if (await change({ action: 'annotate', entryId: editing.entry.id, ...details }))
+            editing.close();
+          return;
+        }
+        if (!clientUuid) return;
+        const common = { clientUuid, ...details };
+        const timed = { ...common, startLocal: start, durationMinutes: Number(minutes) };
+        if (editing) {
+          if (await change({ action: 'edit', entryId: editing.entry.id, ...timed }))
+            editing.close();
+          return;
+        }
+        const result = await change(
+          manual ? { action: 'manual', ...timed } : { action: 'start', ...common },
+        );
+        if (result) {
+          setNote('');
+          if (manual)
+            setStart(
+              toBrisbaneLocalInput(
+                new Date(Date.parse(start + ':00+10:00') + Number(minutes) * 60_000).toISOString(),
+              ),
+            );
+        }
+      }}
+    >
+      {!entry && (
+        <div className="xg-views" role="group" aria-label="Pilot entry method">
+          <button
+            type="button"
+            aria-pressed={manual}
+            disabled={disabled}
+            onClick={() => setManual(true)}
+          >
+            Manual entry
+          </button>
+          <button
+            type="button"
+            aria-pressed={!manual}
+            disabled={disabled}
+            onClick={() => setManual(false)}
+          >
+            Timer
+          </button>
+        </div>
+      )}
+      <fieldset disabled={blocked}>
+        {annotation ? (
+          <p className="xp-note">
+            You can edit the note and billable status. The original client and exact time will stay
+            the same.
+          </p>
+        ) : (
+          <label>
+            Pilot client
+            <select required value={clientUuid ?? ''} onChange={(e) => setChosen(e.target.value)}>
+              {!clientUuid && (
+                <option value="">
+                  {active.length ? 'Choose a pilot client' : 'Select an active client first'}
+                </option>
+              )}
+              {active.map((client) => (
+                <option value={client.uuid} key={client.uuid}>
+                  {client.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {manual && !annotation && (
+          <div className="xp-when">
+            <label>
+              Date
+              <input
+                required
+                type="date"
+                value={date}
+                onChange={(e) => setStart(e.target.value + 'T' + clock)}
+              />
+            </label>
+            <label>
+              Start time
+              <input
+                required
+                type="time"
+                value={clock}
+                onChange={(e) => setStart(date + 'T' + e.target.value)}
+              />
+            </label>
+            <label>
+              Minutes
+              <input
+                required
+                type="number"
+                min={1}
+                max={1440}
+                step={1}
+                value={minutes}
+                onChange={(e) => setMinutes(e.target.value)}
+              />
+            </label>
+          </div>
+        )}
+        <label>
+          Private notes (optional)
+          <input
+            type="text"
+            maxLength={240}
+            value={note}
+            onChange={(e) => {
+              setNote(e.target.value);
+              if (clientUuid) setChosen(clientUuid);
+            }}
+          />
+        </label>
+        <div className="xp-row">
+          <label className="xp-check">
+            <input
+              type="checkbox"
+              checked={billable}
+              onChange={(e) => setBillable(e.target.checked)}
+            />{' '}
+            Billable
+          </label>
+          <div className="xp-row">
+            {editing && (
+              <button className="button secondary" type="button" onClick={editing.close}>
+                Cancel
+              </button>
+            )}
+            <button
+              className="button primary"
+              type="submit"
+              disabled={!!problem || blocked || (!annotation && !clientUuid)}
+            >
+              {editing ? 'Save changes' : manual ? 'Save pilot entry' : 'Start pilot timer'}
+            </button>
+          </div>
+        </div>
+      </fieldset>
+      {full ? (
+        <p className="xp-note">The pilot holds 250 entries. Delete an entry to record more time.</p>
+      ) : (
+        problem && (
+          <small role="alert" className="field-help">
+            {problem}
+          </small>
+        )
+      )}
+    </form>
+  );
+}
+
+export function PilotRecorder(controls: Controls) {
+  const running = controls.data.entries.find((entry) => entry.endAt === null);
   return (
     <section className="panel xp-recorder">
       <div className="xp-row">
         <h3>Record pilot time</h3>
         <span className="xp-note">Brisbane</span>
       </div>
-      {running ? (
-        <RunningTimer entry={running} data={data} disabled={disabled} change={change} />
-      ) : (
-        <form
-          onSubmit={async (event) => {
-            event.preventDefault();
-            if (blocked || problem || !clientUuid) return;
-            const common = { clientUuid, billable, note: note.trim() };
-            const result = await change(
-              manual
-                ? {
-                    action: 'manual',
-                    ...common,
-                    startLocal: start,
-                    durationMinutes: Number(minutes),
-                  }
-                : { action: 'start', ...common },
-            );
-            if (result) {
-              setNote('');
-              if (manual)
-                setStart(
-                  toBrisbaneLocalInput(
-                    new Date(
-                      Date.parse(start + ':00+10:00') + Number(minutes) * 60_000,
-                    ).toISOString(),
-                  ),
-                );
-            }
-          }}
-        >
-          <div className="xg-views" role="group" aria-label="Pilot entry method">
-            <button
-              type="button"
-              aria-pressed={manual}
-              disabled={disabled}
-              onClick={() => setManual(true)}
-            >
-              Manual entry
-            </button>
-            <button
-              type="button"
-              aria-pressed={!manual}
-              disabled={disabled}
-              onClick={() => setManual(false)}
-            >
-              Timer
-            </button>
-          </div>
-          <fieldset disabled={disabled || !active.length || data.entries.length >= 250}>
-            <label>
-              Pilot client
-              <select required value={clientUuid ?? ''} onChange={(e) => setChosen(e.target.value)}>
-                {!clientUuid && (
-                  <option value="">
-                    {active.length ? 'Choose a pilot client' : 'Select an active client first'}
-                  </option>
-                )}
-                {active.map((client) => (
-                  <option value={client.uuid} key={client.uuid}>
-                    {client.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {manual && (
-              <div className="xp-when">
-                <label>
-                  Date
-                  <input
-                    required
-                    type="date"
-                    value={date}
-                    onChange={(e) => setStart(e.target.value + 'T' + clock)}
-                  />
-                </label>
-                <label>
-                  Start time
-                  <input
-                    required
-                    type="time"
-                    value={clock}
-                    onChange={(e) => setStart(date + 'T' + e.target.value)}
-                  />
-                </label>
-                <label>
-                  Minutes
-                  <input
-                    required
-                    type="number"
-                    min={1}
-                    max={1440}
-                    step={1}
-                    value={minutes}
-                    onChange={(e) => setMinutes(e.target.value)}
-                  />
-                </label>
-              </div>
-            )}
-            <label>
-              Notes (optional)
-              <input
-                type="text"
-                maxLength={240}
-                value={note}
-                onChange={(e) => {
-                  setNote(e.target.value);
-                  if (clientUuid) setChosen(clientUuid);
-                }}
-              />
-            </label>
-            <div className="xp-row">
-              <label className="xp-check">
-                <input
-                  type="checkbox"
-                  checked={billable}
-                  onChange={(e) => setBillable(e.target.checked)}
-                />{' '}
-                Billable
-              </label>
-              <button className="button primary" type="submit" disabled={!!problem || blocked}>
-                {manual ? 'Save pilot entry' : 'Start pilot timer'}
-              </button>
-            </div>
-          </fieldset>
-          {data.entries.length >= 250 ? (
-            <p className="xp-note">
-              The pilot holds 250 entries. Delete an entry to record more time.
-            </p>
-          ) : (
-            problem && (
-              <small role="alert" className="field-help">
-                {problem}
-              </small>
-            )
-          )}
-        </form>
-      )}
+      {running ? <RunningTimer entry={running} {...controls} /> : <PilotEntryForm {...controls} />}
     </section>
   );
 }
@@ -475,6 +519,7 @@ function PilotRemoval({
 }
 
 export function PilotLedger({ data, disabled, change }: Controls) {
+  const [editing, setEditing] = useState<string | null>(null);
   const names = new Map(data.selected.map((client) => [client.uuid, client.name]));
   const sorted = [...data.entries].sort((a, b) => b.startAt - a.startAt);
   if (!sorted.length)
@@ -502,13 +547,35 @@ export function PilotLedger({ data, disabled, change }: Controls) {
               <strong>{duration}</strong>
               <small>{entry.billable ? 'Billable' : 'Non-billable'}</small>
             </div>
-            <PilotRemoval
-              key={data.revision}
-              label={label}
-              disabled={disabled}
-              warning={`Permanently delete this ${end ? 'pilot entry' : 'running pilot timer'}?`}
-              remove={() => void change({ action: 'delete', entryId: entry.id })}
-            />
+            {editing === entry.id && end ? (
+              <PilotEntryForm
+                data={data}
+                disabled={disabled}
+                change={change}
+                editing={{ entry, close: () => setEditing(null) }}
+              />
+            ) : (
+              <div className="xp-row xp-entry-actions">
+                {end && (
+                  <button
+                    type="button"
+                    className="link-button"
+                    aria-label={`Edit ${label}`}
+                    disabled={disabled || !!editing}
+                    onClick={() => setEditing(entry.id)}
+                  >
+                    Edit
+                  </button>
+                )}
+                <PilotRemoval
+                  key={data.revision}
+                  label={label}
+                  disabled={disabled || !!editing}
+                  warning={`Permanently delete this ${end ? 'pilot entry' : 'running pilot timer'}?`}
+                  remove={() => void change({ action: 'delete', entryId: entry.id })}
+                />
+              </div>
+            )}
           </li>
         );
       })}
@@ -516,15 +583,37 @@ export function PilotLedger({ data, disabled, change }: Controls) {
   );
 }
 
-function downloadPilot(groups: PilotData['groups'], range: GroupRange) {
-  const url = URL.createObjectURL(
-    new Blob(['\uFEFF', groupCsv(groups, range, true)], { type: 'text/csv;charset=utf-8' }),
-  );
+function downloadPilot({ people, visible }: ReturnType<typeof pilotView>, range: GroupRange) {
+  const csv = people ? pilotTeamCsv(people, range) : groupCsv(visible, range, true);
+  const url = URL.createObjectURL(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = `pilot-group-hours-${range.from}-to-${range.to}.csv`;
+  link.download = `pilot-${people ? 'staff' : 'group'}-hours-${range.from}-to-${range.to}.csv`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function StaffHours({ people }: Pick<ReturnType<typeof pilotView>, 'people'>) {
+  if (!people) return null;
+  return (
+    <section className="xp-staff" aria-label="Hours by staff member">
+      <h3>Hours by staff member</h3>
+      {people.map(({ staffId, name, self, total }) => (
+        <div key={staffId} className="xg-time-row">
+          <div>
+            <strong>
+              {name}
+              {self && ' (you)'}
+            </strong>
+            <small>
+              {total.entryCount} completed {total.entryCount === 1 ? 'entry' : 'entries'}
+            </small>
+          </div>
+          <TimeValues time={total} pilot />
+        </div>
+      ))}
+    </section>
+  );
 }
 
 export function PilotResults({
@@ -535,11 +624,11 @@ export function PilotResults({
 }: Controls & { update: (range: GroupRange) => void }) {
   const [ledger, setLedger] = useState(false);
   const [group, setGroup] = useState('');
+  const [client, setClient] = useState('');
+  const [staff, setStaff] = useState('');
   const [dates, setDates] = useState({ from: data.from, to: data.to });
-  const groups = useMemo(() => pilotGroups(data), [data]);
-  const selected = groups.some((item) => item.uuid === group) ? group : '';
-  const visible = matchingGroups(groups, selected, '');
-  const missing = data.selected.length - groupTotals(groups).members;
+  const report = useMemo(() => pilotView(data, group, client, staff), [data, group, client, staff]);
+  const { groups, visible, people, missing } = report;
   const validation = rangeError(dates);
   const changed = dates.from !== data.from || dates.to !== data.to;
   return (
@@ -550,7 +639,7 @@ export function PilotResults({
             Pilot group report
           </button>
           <button type="button" aria-pressed={ledger} onClick={() => setLedger(true)}>
-            All entries ({data.entries.length})
+            My entries ({data.entries.length})
           </button>
         </div>
         {!ledger && visible.length > 0 && (
@@ -558,31 +647,32 @@ export function PilotResults({
             type="button"
             className="button secondary compact"
             disabled={changed || disabled}
-            onClick={() => downloadPilot(visible, data)}
+            onClick={() => downloadPilot(report, data)}
           >
-            Download pilot CSV
+            {people ? 'Download staff CSV' : 'Download pilot CSV'}
           </button>
         )}
       </div>
       {ledger ? (
         <>
           <p className="xp-note">
-            Your pilot entries across all dates and groups. Times are in Brisbane.
+            Only you can edit your entries or see your notes. All dates and groups are shown in
+            Brisbane time.
           </p>
-          <PilotLedger data={data} disabled={disabled} change={change} />
+          <PilotLedger key={data.revision} data={data} disabled={disabled} change={change} />
         </>
       ) : (
         <>
           {missing > 0 && (
             <p className="message warning">
               {missing} {missing === 1 ? 'client no longer belongs' : 'clients no longer belong'} to
-              a saved group. Their time remains in All entries.
+              a saved group. Their time remains in My entries.
             </p>
           )}
           {groups.length ? (
             <>
               <form
-                className="xp-report-filter"
+                className={people ? 'xp-report-filter xp-team-filter' : 'xp-report-filter'}
                 onSubmit={(e) => {
                   e.preventDefault();
                   if (!validation && !disabled) update(dates);
@@ -590,10 +680,40 @@ export function PilotResults({
               >
                 <GroupFilter
                   label="Report group"
-                  value={selected}
-                  onChange={setGroup}
+                  value={report.groupId}
+                  onChange={(id) => {
+                    setGroup(id);
+                    setClient('');
+                  }}
                   groups={groups}
                 />
+                {people && (
+                  <>
+                    <label>
+                      Report client
+                      <select value={report.clientId} onChange={(e) => setClient(e.target.value)}>
+                        <option value="">All clients</option>
+                        {report.options.map((c) => (
+                          <option key={c.uuid} value={c.uuid}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Staff member
+                      <select value={report.staffId} onChange={(e) => setStaff(e.target.value)}>
+                        <option value="">All staff</option>
+                        {data.team?.map((p) => (
+                          <option key={p.staffId} value={p.staffId}>
+                            {p.name}
+                            {p.self && ' (you)'}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
+                )}
                 <label>
                   From (Brisbane)
                   <input
@@ -627,19 +747,47 @@ export function PilotResults({
               ) : changed ? (
                 <p className="empty">Select Update report to apply these dates.</p>
               ) : (
-                <GroupHours pilot groups={visible} />
+                <>
+                  {people && (
+                    <>
+                      <StaffHours people={people} />
+                      <h3>{report.staffId ? 'Group hours' : 'Combined hours'}</h3>
+                    </>
+                  )}
+                  <GroupHours pilot groups={visible} />
+                  {people && (
+                    <p className="xp-note">
+                      The CSV uses these filters and lists each client once per staff member.
+                    </p>
+                  )}
+                </>
               )}
             </>
           ) : (
-            !missing && (
-              <p className="empty">
-                Select clients above to see their groups and completed pilot time.
-              </p>
-            )
+            <>
+              <StaffHours people={people} />
+              {!missing && (
+                <p className="empty">
+                  Select clients above to see their groups and completed pilot time.
+                </p>
+              )}
+            </>
           )}
         </>
       )}
     </section>
+  );
+}
+
+export function PilotSharing({ team }: Pick<PilotData, 'team'>) {
+  const others = team?.filter((p) => !p.self).map((p) => p.name);
+  if (!others?.length) return null;
+  return (
+    <p className="xp-note">
+      You and <strong>{new Intl.ListFormat('en-AU').format(others)}</strong> can see each other’s
+      pilot clients and completed hours. Only you can see your notes and edit your entries. Select{' '}
+      <strong>Refresh pilot</strong> for the latest totals.
+    </p>
   );
 }
 
@@ -664,6 +812,7 @@ export default function XpmPilot({ csrf }: { csrf: string }) {
             Try real clients with your own pilot entries. Your catalogue and regular timesheets stay
             unchanged. Nothing is sent to Xero.
           </p>
+          <PilotSharing team={data?.team} />
         </div>
         <button
           type="button"

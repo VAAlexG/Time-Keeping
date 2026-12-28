@@ -18,18 +18,24 @@ The time-entry group filter appears with a promoted XPM catalogue and active lin
 
 ## Private test pilot
 
-On the private test site, choose **Pilot mode** or open `/?setup=xpm-pilot` as an administrator.
+Open `/?setup=xpm-pilot` on the private test site using your own work account. Administrators can also choose **Pilot mode**. An invited employee opens directly in the pilot.
 
 1. Choose a group or search the saved directory. Select up to ten active clients. You can select members of different groups.
 2. Choose a selected client and enter a Brisbane start date, time and duration in minutes, or start the pilot timer. Choose billable or non-billable time. Use test notes only.
-3. Open **Pilot group report** and set the group and dates. Completed pilot time appears immediately for the applied period. The report uses the latest saved memberships. A shared client counts once in the combined total. **Download pilot CSV** exports the filtered totals with a pilot label.
-4. **All entries** shows your pilot time across dates, including clients that have since left their groups. Delete an incorrect entry and enter its replacement. **Reset my pilot** clears your own test entries, running timer and selections after confirmation.
+3. Both staff can select the same client independently. Choose **Refresh pilot** to pick up changes from the other person. **Pilot group report** shows completed hours by staff member and the combined hours. Filter by Brisbane dates, group, client or staff member. A client in multiple groups counts once in the combined total. **Download staff CSV** lists one row per staff member and client with the matching group names. Keep the file private.
+4. **My entries** shows your own time across dates, including clients that have left their groups. Edit manual entries, or change a stopped timer's note or billable status while preserving its exact duration. Resetting clears only your own pilot entries, timer and selections after confirmation.
 
-Each administrator has an independent pilot with up to 250 entries. Manual durations can be 1–1,440 minutes. Entries cannot overlap. A timer keeps running across reloads until stopped or removed. A client with pilot entries must have those entries removed before deselection. If a save is interrupted, refresh to check its result before acting again.
+Each person has up to 250 entries. Manual durations can be 1–1,440 minutes. Your own entries cannot overlap. Two staff can record the same time against the same client. A timer keeps running across reloads until stopped or removed. A client with pilot entries must have those entries removed before deselection. If a save is interrupted, refresh to check its result before acting again.
 
 The pilot reads the saved group snapshot. Opening, recording and reporting in the pilot require no Xero requests. They cannot stage links, submit time, close a period, bill, send emails or promote pilot entries. The normal reports and timesheets remain separate. The pilot intentionally bypasses job selection. Validate real classifications and delivery separately before a production rollout.
 
-The pilot API requires the private test origin and matching runtime callback, administrator access, a connected practice, an existing directory, and enabled runtime and catalogue flags. Time delivery, Projects, consent reset and the read proof must all be off. The read-proof Worker denies the route. Writes require CSRF and current connection, directory and administrator revisions. Migration `0018_xpm_group_pilots.sql` adds one isolated pilot document per administrator and removes all pilot data when the grant is retired. A normal token refresh preserves it. Roll back to the previous private Worker to disable the pilot while retaining the additive migration.
+### Access and privacy
+
+Use a private Worker variable `XPM_PILOT_TEAM` containing two distinct email addresses and display names. For example, `[{"email":"owner@example.test","name":"Owner"},{"email":"member@example.test","name":"Colleague"}]`. Keep the real roster outside the repository. Keep the existing administrator list unchanged. Grant the two accounts access only to the private test hostname. Verify the employee can only use the session and pilot endpoints before admitting them at Cloudflare Access. Remove the employee's Access permission before rolling back to a version without this restriction.
+
+Only the configured pair share selected group clients, completed entry counts and billable and non-billable durations for the requested dates. This includes existing pilot data for the current connection. Check existing entries before enabling or changing the pair. Each participant alone sees their own individual entries, notes, timestamps and timer. An unlisted administrator retains an isolated personal pilot. An absent or invalid roster disables sharing and the private app denies employee access.
+
+The pilot API requires the private test origin and matching runtime callback, a connected practice, an existing directory, and enabled runtime and catalogue flags. Time delivery, Projects, consent reset and the read proof must all be off. The read-proof Worker denies the route. Writes require CSRF and current connection, directory and personal pilot revisions. Migration `0018_xpm_group_pilots.sql` adds one isolated pilot document per user and removes all pilot data when the grant is retired. A normal token refresh preserves it. The [weekly SharePoint filing proposal](sharepoint-weekly-filing.md) excludes pilot data.
 
 ## Operations
 

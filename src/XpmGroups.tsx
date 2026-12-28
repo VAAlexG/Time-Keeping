@@ -192,7 +192,7 @@ function outsideSummary(group: DirectoryGroup) {
   return outside ? ` · ${outside} outside the active list` : '';
 }
 
-function TimeValues({ time, pilot }: { time: Time; pilot: boolean }) {
+export function TimeValues({ time, pilot }: { time: Time; pilot: boolean }) {
   const duration = (ms: number) => {
     if (!pilot || ms % 60_000 === 0) return formatDuration(ms);
     if (ms < 1000) return '<1s';

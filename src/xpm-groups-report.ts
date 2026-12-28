@@ -100,7 +100,7 @@ export function groupTotals(groups: ClientGroup[]) {
   };
 }
 
-function cell(value: string | number) {
+export function cell(value: string | number) {
   let text = String(value);
   if (/^[\s\p{Cc}\p{Cf}]*[=+\-@＝＋－＠]/u.test(text)) text = `'${text}`;
   return `"${text.replaceAll('"', '""')}"`;

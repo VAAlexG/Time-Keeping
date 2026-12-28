@@ -4315,7 +4315,8 @@ export default function App() {
           setView('groups');
         else if (
           result.user.canUsePilot &&
-          new URLSearchParams(window.location.search).get('setup') === 'xpm-pilot'
+          (result.user.pilotOnly ||
+            new URLSearchParams(window.location.search).get('setup') === 'xpm-pilot')
         )
           setView('pilot');
       })
@@ -4433,7 +4434,7 @@ export default function App() {
       </main>
     );
   const setupOnly = deploymentMode === 'xpm-read-test';
-  const views: View[] = setupOnly ? [] : ['dashboard', 'history', 'priorities'];
+  const views: View[] = setupOnly || user.pilotOnly ? [] : ['dashboard', 'history', 'priorities'];
   if (!setupOnly) {
     if (user.canManageSchedule) views.push('schedule');
     if (user.canViewReports) views.push('reports');

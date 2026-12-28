@@ -32,6 +32,7 @@ export interface GroupOption {
 }
 
 export interface PilotEntry {
+  source?: 'manual' | 'timer';
   id: string;
   clientUuid: string;
   startAt: number;
@@ -39,7 +40,14 @@ export interface PilotEntry {
   billable: boolean;
   note: string;
 }
+export interface PilotStaff {
+  staffId: string;
+  name: string;
+  self: boolean;
+  clients: { uuid: string; time: GroupTime }[];
+}
 export interface PilotData {
+  team?: PilotStaff[];
   from: string;
   to: string;
   connectionRevision: number;
@@ -52,14 +60,14 @@ export interface PilotData {
 }
 export type PilotAction =
   | { action: 'select' | 'deselect'; clientUuid: string }
-  | {
-      action: 'manual';
+  | { action: 'annotate'; entryId: string; billable: boolean; note: string }
+  | (({ action: 'manual' } | { action: 'edit'; entryId: string }) & {
       clientUuid: string;
       startLocal: string;
       durationMinutes: number;
       billable: boolean;
       note: string;
-    }
+    })
   | { action: 'start'; clientUuid: string; billable: boolean; note: string }
   | { action: 'stop' | 'delete'; entryId: string }
   | { action: 'reset'; confirm: true };

@@ -2,12 +2,22 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PilotData, PilotEntry } from '../server/xpm-groups/types';
-import XpmPilot, { PilotClients, PilotRecorder, PilotLedger, PilotResults } from '../src/XpmPilot';
+import XpmPilot, {
+  PilotClients,
+  PilotEntryForm,
+  PilotRecorder,
+  PilotLedger,
+  PilotResults,
+  PilotSharing,
+} from '../src/XpmPilot';
 import {
+  editableMinutes,
   elapsed,
   manualProblem,
   pilotGroups,
   pilotOptions,
+  pilotTeamCsv,
+  pilotView,
   requestPilot,
   suggestedStart,
 } from '../src/xpm-pilot';
@@ -52,7 +62,190 @@ const data: PilotData = {
   ],
 };
 const controls = { data, disabled: false, change: async () => null };
+const team = [
+  { staffId: 'self-id', name: 'Taylor', self: true, clients: [member] },
+  {
+    staffId: 'peer-id',
+    name: 'Morgan',
+    self: false,
+    clients: [
+      { uuid: 'a', time: { localId: 'a', entryCount: 2, billableMs: 0, nonBillableMs: 900_000 } },
+      { uuid: 'b', time: { localId: 'b', entryCount: 1, billableMs: 3_600_000, nonBillableMs: 0 } },
+    ],
+  },
+];
+const shared: PilotData = { ...data, team };
 afterEach(() => vi.unstubAllGlobals());
+
+describe('shared pilot hours', () => {
+  it('shows staff totals and counts each client once across all memberships', () => {
+    const original = structuredClone(shared);
+    const report = pilotView(shared);
+    expect(report.options.map((c) => c.uuid)).toEqual(['b', 'a']);
+    expect(report.people?.map((p) => p.total)).toMatchObject([
+      { entryCount: 1, billableMs: 1_800_000, nonBillableMs: 0 },
+      { entryCount: 3, billableMs: 3_600_000, nonBillableMs: 900_000 },
+    ]);
+    expect(groupTotals(report.visible)).toMatchObject({
+      members: 2,
+      memberships: 4,
+      time: { entryCount: 4, billableMs: 5_400_000, nonBillableMs: 900_000 },
+    });
+    expect(shared).toEqual(original);
+    const html = renderToStaticMarkup(
+      createElement(PilotResults, { ...controls, data: shared, update: () => undefined }),
+    );
+    for (const text of [
+      'Hours by staff member',
+      'Taylor (you)',
+      'Morgan',
+      '3 completed entries',
+      'Combined hours',
+      '1h 45m',
+      'My entries (1)',
+      'Report client',
+      'All staff',
+      'Bank House',
+      'Download staff CSV',
+    ])
+      expect(html).toContain(text);
+    expect(html).not.toContain(entry.note);
+    const disclosure = renderToStaticMarkup(createElement(PilotSharing, shared));
+    expect(disclosure).toContain('Morgan');
+    expect(disclosure).toContain('Only you can see your notes');
+    expect(disclosure).toContain('Refresh pilot');
+    expect(renderToStaticMarkup(createElement(PilotSharing, data))).toBe('');
+  });
+
+  it('filters by group, client and staff without borrowing personal time and retains zero rows', () => {
+    const group = pilotView(shared, 'g2');
+    expect(group.options.map((c) => c.uuid)).toEqual(['a']);
+    expect(groupTotals(group.visible).time).toEqual({
+      entryCount: 3,
+      billableMs: 1_800_000,
+      nonBillableMs: 900_000,
+    });
+    const peer = pilotView(shared, 'g1', 'a', 'peer-id');
+    expect(peer.people).toHaveLength(1);
+    expect(groupTotals(peer.visible)).toMatchObject({
+      members: 1,
+      time: { entryCount: 2, billableMs: 0, nonBillableMs: 900_000 },
+    });
+    const oneClient = pilotView(shared, '', 'b');
+    expect(oneClient.people?.map((p) => p.total.entryCount)).toEqual([0, 1]);
+    expect(groupTotals(oneClient.visible)).toMatchObject({
+      members: 1,
+      memberships: 2,
+      time: { entryCount: 1, billableMs: 3_600_000 },
+    });
+    expect(pilotView(shared, 'g3', 'a').clientId).toBe('');
+  });
+
+  it('works before the current user selects a client or records their own time', () => {
+    const view = {
+      ...shared,
+      selected: [],
+      entries: [],
+      team: [{ ...team[0], clients: [] }, team[1]],
+    };
+    const html = renderToStaticMarkup(
+      createElement(PilotResults, { ...controls, data: view, update: () => undefined }),
+    );
+    expect(html).toContain('My entries (0)');
+    expect(html).toContain('0 completed entries');
+    expect(html).toContain('1h 15m');
+    expect(html).toContain('Bank House');
+    expect(html).not.toContain('no longer belong');
+    const empty = renderToStaticMarkup(
+      createElement(PilotResults, {
+        ...controls,
+        data: { ...view, team: team.map((p) => ({ ...p, clients: [] })) },
+        update: () => undefined,
+      }),
+    );
+    expect(empty.match(/0 completed entries/g)).toHaveLength(2);
+    expect(empty).not.toContain('Download staff CSV');
+  });
+
+  it('exports one row per staff and client using the visible filters and no personal notes or staff IDs', () => {
+    const report = pilotView(shared);
+    const csv = pilotTeamCsv(report.people!, shared);
+    expect(csv.trim().split('\r\n')).toHaveLength(5);
+    expect(csv).toContain(
+      '"Taylor","River Estate","a","Business · Family trust","2026-12-01","2026-12-17","1","0.5000000","0.5000000","0.0000000"',
+    );
+    expect(csv).toContain(
+      '"Morgan","River Estate","a","Business · Family trust","2026-12-01","2026-12-17","2","0.2500000","0.0000000","0.2500000"',
+    );
+    expect(csv).not.toContain(entry.note);
+    expect(csv).not.toContain('peer-id');
+    const filtered = pilotTeamCsv(pilotView(shared, 'g1', 'b', 'peer-id').people!, shared);
+    expect(filtered.trim().split('\r\n')).toHaveLength(2);
+    expect(filtered).toContain('"Morgan","Bank House","b","Family trust"');
+    expect(filtered).not.toContain('Taylor');
+    expect(filtered).not.toContain('River Estate');
+  });
+
+  it('neutralises formulas in staff, group and client names and quotes embedded delimiters', () => {
+    const view = {
+      ...shared,
+      team: [{ ...team[0], name: '\t=1+1' }],
+      groups: [{ uuid: 'g', name: '  +Group', clients: [{ ...member, name: '@x,"y"' }] }],
+    };
+    const csv = pilotTeamCsv(pilotView(view).people!, view);
+    expect(csv).toContain(`"'\t=1+1","'@x,""y""","a","'  +Group"`);
+  });
+});
+
+describe('editing private pilot entries', () => {
+  it('allows changing a manual entry without ignoring any other overlap', () => {
+    expect(editableMinutes(entry)).toBe(30);
+    expect(manualProblem([entry], '2026-12-17T09:00', 20, entry.id)).toBe('');
+    expect(
+      manualProblem(
+        [entry, { ...entry, id: 'second', startAt: start + 1_800_000, endAt: null }],
+        '2026-12-17T09:00',
+        31,
+        entry.id,
+      ),
+    ).toContain('overlaps');
+    const editor = renderToStaticMarkup(
+      createElement(PilotEntryForm, { ...controls, editing: { entry, close: () => undefined } }),
+    );
+    for (const value of ['2026-12-17', '09:00', '30', entry.note])
+      expect(editor).toContain(`value="${value}"`);
+    expect(editor).toContain('Save changes');
+    expect(editor).not.toContain('overlaps');
+    expect(editor).not.toContain('Start pilot timer');
+  });
+  it('restricts timers to annotations and hides edit controls while running', () => {
+    const timer = { ...entry, source: 'timer' as const };
+    expect(editableMinutes(timer)).toBeNull();
+    expect(editableMinutes({ ...entry, startAt: start + 1 })).toBeNull();
+    expect(editableMinutes({ ...entry, endAt: start + 1_799_999 })).toBeNull();
+    const editor = renderToStaticMarkup(
+      createElement(PilotEntryForm, {
+        ...controls,
+        editing: { entry: timer, close: () => undefined },
+      }),
+    );
+    expect(editor).toContain('exact time');
+    expect(editor).toContain(entry.note);
+    expect(editor).toContain('Billable');
+    expect(editor).not.toContain('Minutes');
+    expect(editor).not.toContain('type="time"');
+    expect(renderToStaticMarkup(createElement(PilotLedger, controls))).toContain(
+      'Edit River Estate',
+    );
+    const running = renderToStaticMarkup(
+      createElement(PilotLedger, {
+        ...controls,
+        data: { ...data, entries: [{ ...timer, endAt: null }] },
+      }),
+    );
+    expect(running).not.toContain('Edit River Estate');
+  });
+});
 
 describe('isolated pilot requests', () => {
   it('confines reads and mutations to the pilot endpoint with the exact current revisions', async () => {
