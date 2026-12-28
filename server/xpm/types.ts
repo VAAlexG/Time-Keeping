@@ -12,6 +12,7 @@ export type {
 export interface XpmEnv {
   DB: D1Database;
   XPM_ENABLED?: string;
+  XPM_PILOT_TEAM?: string;
   XPM_CONSENT_RESET_ENABLED?: string;
   XPM_CATALOGUE_ENABLED?: string;
   XPM_TIME_ENABLED?: string;

@@ -83,6 +83,8 @@ import { xpmTimeRoutes } from './xpm-time-routes';
 import { getXpmCatalogueSelection } from '../server/xpm-catalogue/selection';
 import { catalogueSource, requireLegacyCatalogueSource } from '../server/xpm-catalogue/source';
 import { prepareCatalogueClassification } from '../server/xpm/classification';
+import { pilotEnabled, pilotTeam, restrictToPilot, runPilot } from '../server/xpm-groups/pilot';
+import { groupOptions, groupsEnabled, readGroups, syncGroups } from '../server/xpm-groups/runtime';
 import { XpmProblem } from '../server/xpm/types';
 import {
   billingReviewData,
@@ -206,7 +208,10 @@ function classification(input: z.infer<typeof workSchema>): WorkClassificationIn
       }
     : { workType: 'internal', internalActivityId: input.internalActivityId, billable: false };
 }
-async function selectableCatalog(env: Env, input: { search?: string; clientId?: string } = {}) {
+async function selectableCatalog(
+  env: Env,
+  input: { search?: string; clientId?: string; allowedClientIds?: string[] } = {},
+) {
   const store = new D1TimeStore(env.DB);
   const current = await getXpmCatalogueSelection(env.DB, input);
   const internalActivities = await store.listInternalActivities(true);
@@ -530,12 +535,28 @@ export function createApp(
         { error: 'This Microsoft account is not permitted to use Timekeeper.' },
         403,
       );
+    const role = isAdminEmail(identity.email, context.env.ADMIN_EMAILS) ? 'admin' : 'employee';
+    if (restrictToPilot(context.env, context.req.url, role)) {
+      const route = `${context.req.method} ${context.req.path}`;
+      if (
+        options.xpmReadOnly ||
+        !pilotEnabled(context.env, context.req.url) ||
+        !pilotTeam(context.env, identity.email) ||
+        !['GET /api/session', 'GET /api/xpm-groups/pilot', 'POST /api/xpm-groups/pilot'].includes(
+          route,
+        )
+      )
+        return context.json(
+          { error: 'This account cannot use that part of the private test app.' },
+          403,
+        );
+    }
     const actor = await new D1TimeStore(context.env.DB).upsertUser({
       accessSubject: identity.subject,
       entraObjectId: identity.entraObjectId,
       email: identity.email,
       displayName: identity.displayName,
-      role: isAdminEmail(identity.email, context.env.ADMIN_EMAILS) ? 'admin' : 'employee',
+      role,
     });
     context.set('actor', actor);
     if (!['GET', 'HEAD', 'OPTIONS'].includes(context.req.method) && !validCsrf(context))
@@ -551,6 +572,48 @@ export function createApp(
   app.route('/api/xpm-catalogue', xpmCatalogueRoutes());
   app.route('/api/xpm-time', xpmTimeRoutes());
 
+  app.on(['GET', 'POST'], '/api/xpm-groups/pilot', async (context) => {
+    const data = await runPilot(
+      context.env,
+      context.get('actor'),
+      context.req.url,
+      { from: context.req.query('from') ?? '', to: context.req.query('to') ?? '' },
+      context.req.method === 'POST' ? { body: await parseJson(context) } : undefined,
+    );
+    return context.json(data);
+  });
+
+  app.get('/api/xpm-groups', async (context) => {
+    const denied = requireReportAccess(context);
+    if (denied) return denied;
+    return context.json(
+      await readGroups(context.env, {
+        from: context.req.query('from') ?? '',
+        to: context.req.query('to') ?? '',
+      }),
+    );
+  });
+  app.get('/api/xpm-groups/options', async (context) =>
+    context.json(await groupOptions(context.env)),
+  );
+  app.post('/api/xpm-groups/sync', async (context) => {
+    const denied = requireAdmin(context);
+    if (denied) return denied;
+    const input = z
+      .object({
+        expectedConnectionRevision: z.number().int().nonnegative(),
+        expectedRevision: z.number().int().nonnegative(),
+      })
+      .strict()
+      .safeParse(await parseJson(context));
+    if (!input.success)
+      return context.json(
+        { error: 'Refresh groups and use the current practice and group revisions.' },
+        400,
+      );
+    return context.json(await syncGroups(context.env, context.get('actor'), input.data));
+  });
+
   app.get('/api/health', async (context) => {
     await context.env.DB.prepare('SELECT 1').first();
     return context.json({
@@ -562,6 +625,8 @@ export function createApp(
   });
   app.get('/api/session', (context) => {
     const actor = context.get('actor');
+    const pilotOnly = restrictToPilot(context.env, context.req.url, actor.role);
+    const standard = !pilotOnly && !options.xpmReadOnly;
     return context.json({
       authenticated: true,
       deploymentMode: options.xpmReadOnly ? 'xpm-read-test' : 'standard',
@@ -571,9 +636,15 @@ export function createApp(
         email: actor.email,
         displayName: actor.displayName,
         role: actor.role,
-        canViewReports: !options.xpmReadOnly && canViewReports(actor, context.env),
-        canManageSchedule: !options.xpmReadOnly && canManageSchedule(actor),
-        canReviewBilling: !options.xpmReadOnly && canReviewBilling(actor, context.env),
+        pilotOnly,
+        canUsePilot:
+          !options.xpmReadOnly &&
+          (actor.role === 'admin' || pilotOnly) &&
+          pilotEnabled(context.env, context.req.url),
+        canViewGroups: standard && groupsEnabled(context.env) && canViewReports(actor, context.env),
+        canViewReports: standard && canViewReports(actor, context.env),
+        canManageSchedule: standard && canManageSchedule(actor),
+        canReviewBilling: standard && canReviewBilling(actor, context.env),
       },
       logoutUrl: '/cdn-cgi/access/logout',
     });
@@ -666,6 +737,20 @@ export function createApp(
     const clientId = context.req.query('clientId');
     if (clientId && !idSchema.safeParse(clientId).success)
       return context.json({ error: 'Invalid client.' }, 400);
+    const groupId = context.req.query('groupId');
+    if (groupId !== undefined) {
+      const { groups, generation } = await groupOptions(context.env);
+      const option = groups.find((item) => item.uuid === groupId);
+      if (!option) return context.json({ error: 'Refresh the available client groups.' }, 409);
+      const filtered = await selectableCatalog(context.env, {
+        search,
+        clientId,
+        allowedClientIds: option.clientIds,
+      });
+      if (filtered.source !== 'xpm' || filtered.generation !== generation)
+        return context.json({ error: 'Refresh the active client catalogue.' }, 409);
+      return context.json(filtered);
+    }
     return context.json(await selectableCatalog(context.env, { search, clientId }));
   });
 
