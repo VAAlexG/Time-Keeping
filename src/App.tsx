@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import XpmPilot from './XpmPilot';
+import XpmGroups from './XpmGroups';
+import type { GroupOption } from '../server/xpm-groups/types';
+import XpmReadSetup from './XpmReadSetup';
+import XpmRuntimeSetup from './XpmRuntimeSetup';
 import {
   api,
   downloadClientReport,
@@ -28,7 +33,6 @@ import type {
   FinalizedReportSummary,
   HistoryData,
   ManualEntryPayload,
-  PracticeData,
   PriorityAssignee,
   PriorityItem,
   ScheduleOccurrence,
@@ -47,7 +51,10 @@ type View =
   | 'priorities'
   | 'schedule'
   | 'reports'
+  | 'groups'
+  | 'pilot'
   | 'billing'
+  | 'xpm'
   | 'projects'
   | 'practice';
 type WorkForm = {
@@ -252,14 +259,14 @@ function emptyWork(catalog?: Catalog): WorkForm {
     internalNote: '',
   };
 }
-function payload(value: WorkForm): WorkPayload {
+function payload(value: WorkForm, source?: Catalog['source']): WorkPayload {
   return value.workType === 'client'
     ? {
         workType: 'client',
         clientId: value.clientId,
         ...(value.jobId ? { jobId: value.jobId } : {}),
-        ...(value.xeroProjectId ? { xeroProjectId: value.xeroProjectId } : {}),
-        ...(value.xeroTaskId ? { xeroTaskId: value.xeroTaskId } : {}),
+        ...(source !== 'xpm' && value.xeroProjectId ? { xeroProjectId: value.xeroProjectId } : {}),
+        ...(source !== 'xpm' && value.xeroTaskId ? { xeroTaskId: value.xeroTaskId } : {}),
         billable: value.billable,
         clientDescription: value.clientDescription,
         internalNote: value.internalNote,
@@ -306,39 +313,95 @@ function WorkFields({
   catalog,
   compact = false,
   staffName,
+  historicalEntry,
 }: {
   value: WorkForm;
   onChange: (value: WorkForm) => void;
   catalog: Catalog;
   compact?: boolean;
   staffName?: string;
+  historicalEntry?: Entry | null;
 }) {
   const [clientSearch, setClientSearch] = useState('');
+  const [groupId, setGroupId] = useState('');
+  const [options, setOptions] = useState<GroupOption[]>([]);
+  const [filterError, setFilterError] = useState('');
+  const group = options.find((item) => item.uuid === groupId);
+  useEffect(() => {
+    setOptions([]);
+    setGroupId('');
+    if (catalog.source !== 'xpm') return;
+    let current = true;
+    api<{ groups: GroupOption[]; generation: number | null }>('/api/xpm-groups/options')
+      .then((result) => {
+        if (current && result.generation === catalog.generation) setOptions(result.groups);
+      })
+      .catch(() => {
+        if (current)
+          setFilterError('Group filters are unavailable. You can still search for a client.');
+      });
+    return () => {
+      current = false;
+    };
+  }, [catalog.source, catalog.tenantId, catalog.generation]);
   const [matchedClients, setMatchedClients] = useState(catalog.clients);
+  const [matchedJobs, setMatchedJobs] = useState(catalog.jobs);
   const [xeroOptions, setXeroOptions] = useState<XeroWorkOptions | null>(null);
   const [xeroLoading, setXeroLoading] = useState(false);
   const [xeroError, setXeroError] = useState('');
   useEffect(() => {
     const query = clientSearch.trim();
-    if (query.length < 2) {
+    if (!group && query.length < 2) {
       setMatchedClients(catalog.clients);
       return;
     }
     let current = true;
     const timer = window.setTimeout(() => {
-      api<Catalog>(`/api/catalog?search=${encodeURIComponent(query)}`)
-        .then((result) => current && setMatchedClients(result.clients))
-        .catch(() => current && setMatchedClients(catalog.clients));
+      const params = new URLSearchParams({ search: query });
+      if (group) params.set('groupId', group.uuid);
+      api<Catalog>(`/api/catalog?${params}`)
+        .then((result) => {
+          if (!current) return;
+          if (
+            group &&
+            (result.generation !== catalog.generation || result.tenantId !== catalog.tenantId)
+          ) {
+            setMatchedClients([]);
+            setFilterError('Client options changed. Refresh this page.');
+            return;
+          }
+          setMatchedClients(result.clients);
+          setFilterError('');
+        })
+        .catch(() => {
+          if (!current) return;
+          setMatchedClients(group ? [] : catalog.clients);
+          if (group) setFilterError('The group could not be loaded. Refresh or choose all groups.');
+        });
     }, 250);
     return () => {
       current = false;
       window.clearTimeout(timer);
     };
-  }, [catalog.clients, clientSearch]);
+  }, [catalog.clients, catalog.tenantId, catalog.generation, clientSearch, group]);
   useEffect(() => {
-    if (value.workType !== 'client' || !value.clientId) {
+    setMatchedJobs(catalog.jobs);
+    if (value.workType !== 'client' || !value.clientId) return;
+    const controller = new AbortController();
+    api<Catalog>(`/api/catalog?clientId=${encodeURIComponent(value.clientId)}`, {
+      signal: controller.signal,
+    })
+      .then((result) => {
+        if (!controller.signal.aborted) setMatchedJobs(result.jobs);
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [catalog.jobs, value.clientId, value.workType]);
+  useEffect(() => {
+    if (catalog.source === 'xpm' || value.workType !== 'client' || !value.clientId) {
       setXeroOptions(null);
       setXeroError('');
+      setXeroLoading(false);
       return;
     }
     const controller = new AbortController();
@@ -358,9 +421,10 @@ function WorkFields({
       })
       .finally(() => !controller.signal.aborted && setXeroLoading(false));
     return () => controller.abort();
-  }, [value.clientId, value.jobId, value.workType]);
+  }, [catalog.source, value.clientId, value.jobId, value.workType]);
   useEffect(() => {
     if (
+      catalog.source !== 'xpm' &&
       value.workType === 'client' &&
       !value.xeroProjectId &&
       !value.xeroTaskId &&
@@ -373,11 +437,16 @@ function WorkFields({
         xeroTaskId: xeroOptions.suggestedTaskId,
       });
     }
-  }, [onChange, value, xeroOptions]);
-  const clients = useMemo(() => matchedClients, [matchedClients]);
+  }, [catalog.source, onChange, value, xeroOptions]);
+  const clients = useMemo(() => {
+    if (!group) return matchedClients;
+    const ids = new Set(group.clientIds);
+    return matchedClients.filter((client) => ids.has(client.id));
+  }, [matchedClients, group]);
+  const selectedClient = catalog.clients.find((item) => item.id === value.clientId);
   const jobs = useMemo(
-    () => catalog.jobs.filter((job) => job.clientId === value.clientId),
-    [catalog.jobs, value.clientId],
+    () => matchedJobs.filter((job) => job.clientId === value.clientId),
+    [matchedJobs, value.clientId],
   );
   const chooseClient = (clientId: string) =>
     onChange({
@@ -389,7 +458,7 @@ function WorkFields({
       billable: true,
     });
   const chooseJob = (jobId: string) => {
-    const job = catalog.jobs.find((item) => item.id === jobId);
+    const job = matchedJobs.find((item) => item.id === jobId);
     onChange({
       ...value,
       jobId,
@@ -438,8 +507,29 @@ function WorkFields({
       </fieldset>
       {value.workType === 'client' ? (
         <>
+          {options.length > 0 && (
+            <label>
+              Client group
+              <select
+                value={groupId}
+                onChange={(event) => {
+                  setGroupId(event.target.value);
+                  setClientSearch('');
+                  setFilterError('');
+                }}
+              >
+                <option value="">All groups</option>
+                {options.map((item) => (
+                  <option key={item.uuid} value={item.uuid}>
+                    {item.name} ({item.clientIds.length})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label>
             Client
+            {filterError && <span role="status">{filterError}</span>}
             <input
               className="catalog-search"
               value={clientSearch}
@@ -453,6 +543,15 @@ function WorkFields({
               required
             >
               <option value="">Choose client</option>
+              {value.clientId && !clients.some((client) => client.id === value.clientId) && (
+                <option value={value.clientId}>
+                  {selectedClient?.name ??
+                    (historicalEntry?.clientId === value.clientId
+                      ? historicalEntry.clientName
+                      : 'Current client')}
+                  {selectedClient ? ' (outside filter)' : ' (current selection)'}
+                </option>
+              )}
               {clients.map((client) => (
                 <option key={client.id} value={client.id}>
                   {client.name}
@@ -477,63 +576,79 @@ function WorkFields({
                   {job.jobCode ? ` (${job.jobCode})` : ''}
                 </option>
               ))}
+              {historicalEntry?.clientId === value.clientId &&
+                historicalEntry?.jobId === value.jobId &&
+                value.jobId &&
+                !jobs.some((job) => job.id === value.jobId) && (
+                  <option value={value.jobId}>{historicalEntry.jobName} (historical entry)</option>
+                )}
             </select>
             {value.clientId && !jobs.length && (
               <small className="field-help">
-                No active FYI jobs are available. You can clock time now and classify it later.
+                No current jobs are available for this client. Local time can be saved; a reviewed
+                job is required before XPM export.
               </small>
             )}
           </label>
-          <label>
-            Xero project <span>Required before upload</span>
-            <select
-              value={value.xeroProjectId}
-              onChange={(event) =>
-                onChange({
-                  ...value,
-                  xeroProjectId: event.target.value,
-                  xeroTaskId: '',
-                })
-              }
-              disabled={xeroLoading || !value.clientId || !xeroOptions?.connected}
-            >
-              <option value="">
-                {xeroLoading
-                  ? 'Loading Xero projects...'
-                  : xeroOptions?.connected
-                    ? 'Not mapped yet'
-                    : 'Xero is not connected'}
-              </option>
-              {(xeroOptions?.projects ?? []).map((project) => (
-                <option key={project.id} value={project.id}>
-                  {project.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Xero task / activity <span>Required before upload</span>
-            <select
-              value={value.xeroTaskId}
-              onChange={(event) => onChange({ ...value, xeroTaskId: event.target.value })}
-              disabled={!value.xeroProjectId || xeroLoading}
-            >
-              <option value="">
-                {value.xeroProjectId ? 'Choose task / activity' : 'Choose Xero project first'}
-              </option>
-              {xeroTasks.map((task) => (
-                <option key={task.id} value={task.id}>
-                  {task.name} · {task.chargeType.replaceAll('_', ' ').toLowerCase()}
-                </option>
-              ))}
-            </select>
-            {selectedTask && (
-              <small className="field-help neutral-help">
-                {selectedTask.chargeType.replaceAll('_', ' ')}
-                {formattedRate ? ` · ${formattedRate}` : ' · no hourly rate supplied'}
-              </small>
-            )}
-          </label>
+          {catalog.source !== 'xpm' ? (
+            <>
+              <label>
+                Xero project <span>Required before upload</span>
+                <select
+                  value={value.xeroProjectId}
+                  onChange={(event) =>
+                    onChange({
+                      ...value,
+                      xeroProjectId: event.target.value,
+                      xeroTaskId: '',
+                    })
+                  }
+                  disabled={xeroLoading || !value.clientId || !xeroOptions?.connected}
+                >
+                  <option value="">
+                    {xeroLoading
+                      ? 'Loading Xero projects...'
+                      : xeroOptions?.connected
+                        ? 'Not mapped yet'
+                        : 'Xero is not connected'}
+                  </option>
+                  {(xeroOptions?.projects ?? []).map((project) => (
+                    <option key={project.id} value={project.id}>
+                      {project.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Xero task / activity <span>Required before upload</span>
+                <select
+                  value={value.xeroTaskId}
+                  onChange={(event) => onChange({ ...value, xeroTaskId: event.target.value })}
+                  disabled={!value.xeroProjectId || xeroLoading}
+                >
+                  <option value="">
+                    {value.xeroProjectId ? 'Choose task / activity' : 'Choose Xero project first'}
+                  </option>
+                  {xeroTasks.map((task) => (
+                    <option key={task.id} value={task.id}>
+                      {task.name} · {task.chargeType.replaceAll('_', ' ').toLowerCase()}
+                    </option>
+                  ))}
+                </select>
+                {selectedTask && (
+                  <small className="field-help neutral-help">
+                    {selectedTask.chargeType.replaceAll('_', ' ')}
+                    {formattedRate ? ` · ${formattedRate}` : ' · no hourly rate supplied'}
+                  </small>
+                )}
+              </label>
+            </>
+          ) : (
+            <small className="field-help">
+              Practice Manager supplies the current clients and jobs. An administrator reviews the
+              staff and job-task mapping before time is sent.
+            </small>
+          )}
           <label className="billable-control">
             <input
               type="checkbox"
@@ -768,15 +883,14 @@ function EntryDialog({
     setSaving(true);
     try {
       await onSave({
-        ...payload(work),
+        ...payload(work, catalog.source),
         workDate,
         startTime,
         durationMinutes,
         startLocal,
         endLocal,
-        ...(entry?.lockedAt
-          ? { correctionReason: correctionReason.trim(), expectedRevision: entry.revision ?? 1 }
-          : {}),
+        ...(entry ? { expectedRevision: entry.revision ?? 1 } : {}),
+        ...(entry?.lockedAt ? { correctionReason: correctionReason.trim() } : {}),
       });
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Unable to save the entry.');
@@ -839,6 +953,7 @@ function EntryDialog({
               onChange={setWork}
               catalog={catalog}
               staffName={entry?.userDisplayName ?? user.displayName}
+              historicalEntry={entry}
             />
           </div>
           <label>
@@ -982,7 +1097,7 @@ function Dashboard({
     try {
       const result = await api<{ xeroWarning?: string | null }>(
         '/api/clock-in',
-        { method: 'POST', body: JSON.stringify(payload(work)) },
+        { method: 'POST', body: JSON.stringify(payload(work, data.catalog.source)) },
         csrf,
       );
       setWork((value) => ({ ...value, clientDescription: '', internalNote: '' }));
@@ -1074,8 +1189,8 @@ function Dashboard({
           <div className="catalog-empty">
             <strong>No work catalogue is available yet.</strong>
             <p>
-              An administrator can sync FYI or import the client and job CSV. Internal activities
-              remain available after the database migration.
+              Ask a practice administrator to check your client and job catalogue or enable an
+              internal activity.
             </p>
           </div>
         )}
@@ -2609,7 +2724,15 @@ function billingStatusLabel(item: BillingReviewItem): string {
   }
 }
 
-function BillingReview({ csrf, isAdmin }: { csrf: string; isAdmin: boolean }) {
+function BillingReview({
+  csrf,
+  isAdmin,
+  allowNew = true,
+}: {
+  csrf: string;
+  isAdmin: boolean;
+  allowNew?: boolean;
+}) {
   const [data, setData] = useState<BillingReviewData | null>(null);
   const [selected, setSelected] = useState<BillingReviewItem | null>(null);
   const [state, setState] = useState('');
@@ -2790,6 +2913,7 @@ function BillingReview({ csrf, isAdmin }: { csrf: string; isAdmin: boolean }) {
   }
   const requiredWarnings = selected?.warnings.filter((warning) => warning.requiresAcknowledgement);
   const canApprove = Boolean(
+    allowNew &&
     selected &&
     selected.reviewState === 'eligible' &&
     !selected.blockers.length &&
@@ -2800,21 +2924,25 @@ function BillingReview({ csrf, isAdmin }: { csrf: string; isAdmin: boolean }) {
       <section className="panel billing-hero">
         <div>
           <p className="eyebrow">Reviewed time to Xero Projects</p>
-          <h2>Billing review</h2>
+          <h2>{allowNew ? 'Billing review' : 'Previous Projects deliveries'}</h2>
           <p className="muted">
-            Approve the exact locked-time payload. Internal notes never appear here or in Xero.
+            {allowNew
+              ? 'Approve the exact locked-time payload. Internal notes never appear here or in Xero.'
+              : 'New Projects approvals and sends are disabled after the Practice Manager switch. Existing receipts can be reviewed and reconciled.'}
           </p>
         </div>
         <div className="billing-connection">
-          <span className={`status-dot ${data?.uploadsEnabled ? 'live' : ''}`} />
+          <span className={`status-dot ${allowNew && data?.uploadsEnabled ? 'live' : ''}`} />
           <span>
             {data?.tenantName ?? 'Xero not connected'}
             <small>
-              {!data?.uploadsEnabled
-                ? 'Uploads disabled'
-                : data.processingPaused
-                  ? 'Processing paused'
-                  : 'Processing available'}
+              {!allowNew
+                ? 'Previous integration · new sends disabled'
+                : !data?.uploadsEnabled
+                  ? 'Uploads disabled'
+                  : data.processingPaused
+                    ? 'Processing paused'
+                    : 'Processing available'}
             </small>
           </span>
         </div>
@@ -2870,7 +2998,9 @@ function BillingReview({ csrf, isAdmin }: { csrf: string; isAdmin: boolean }) {
                   'Eligible queued uploads were handed to the durable processor.',
                 )
               }
-              disabled={Boolean(busy) || !data?.uploadsEnabled || data.processingPaused}
+              disabled={
+                !allowNew || Boolean(busy) || !data?.uploadsEnabled || data.processingPaused
+              }
             >
               {busy === 'outbox' ? 'Processing...' : 'Process eligible queue'}
             </button>
@@ -3108,8 +3238,10 @@ function BillingReview({ csrf, isAdmin }: { csrf: string; isAdmin: boolean }) {
                   </button>
                   <button
                     className="button attention"
-                    disabled={Boolean(busy)}
-                    onClick={() => void reconcileNotFound()}
+                    disabled={!allowNew || Boolean(busy)}
+                    onClick={() => {
+                      if (allowNew) void reconcileNotFound();
+                    }}
                   >
                     Verified missing — retry
                   </button>
@@ -3671,12 +3803,9 @@ function Practice({
   csrf: string;
   onAmendmentChanged: () => Promise<void> | void;
 }) {
-  const [data, setData] = useState<PracticeData | null>(null);
+  const [data, setData] = useState<Catalog | null>(null);
   const [exceptions, setExceptions] = useState<{ entry: Entry; reasons: string[] }[]>([]);
   const [amendments, setAmendments] = useState<CloseAmendmentAdminData | null>(null);
-  const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [newActivity, setNewActivity] = useState('');
   const [amendmentBusy, setAmendmentBusy] = useState('');
   const [amendmentMessage, setAmendmentMessage] = useState('');
   const [amendmentError, setAmendmentError] = useState('');
@@ -3688,7 +3817,7 @@ function Practice({
   });
   const load = useCallback(async () => {
     const [practice, exceptionData, amendmentData] = await Promise.all([
-      api<PracticeData>('/api/admin/practice'),
+      api<Catalog>('/api/admin/practice'),
       api<{ exceptions: { entry: Entry; reasons: string[] }[] }>('/api/admin/exceptions'),
       api<CloseAmendmentAdminData>('/api/admin/close-amendments'),
     ]);
@@ -3708,55 +3837,6 @@ function Practice({
   useEffect(() => {
     void load();
   }, [load]);
-  async function sync() {
-    setBusy(true);
-    setMessage('');
-    try {
-      await api('/api/admin/fyi-sync', { method: 'POST' }, csrf);
-      setMessage('FYI sync completed.');
-      await load();
-    } catch (caught) {
-      setMessage(caught instanceof Error ? caught.message : 'FYI sync failed.');
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function importCsv(file?: File) {
-    if (!file) return;
-    setBusy(true);
-    setMessage('');
-    try {
-      const csv = await file.text();
-      await api(
-        '/api/admin/catalog-import',
-        { method: 'POST', headers: { 'Content-Type': 'text/csv' }, body: csv },
-        csrf,
-      );
-      setMessage('CSV catalogue imported.');
-      await load();
-    } catch (caught) {
-      setMessage(caught instanceof Error ? caught.message : 'CSV import failed.');
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function saveActivity(name: string, active: boolean, id?: string) {
-    await api(
-      '/api/admin/internal-activities',
-      { method: 'POST', body: JSON.stringify({ id, name, active }) },
-      csrf,
-    );
-    setNewActivity('');
-    await load();
-  }
-  async function setDefault(id: string, billable: boolean) {
-    await api(
-      `/api/admin/jobs/${id}/billable-default`,
-      { method: 'PUT', body: JSON.stringify({ billable }) },
-      csrf,
-    );
-    await load();
-  }
   async function openAmendmentWindow(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (
@@ -3833,9 +3913,6 @@ function Practice({
     }
   }
   if (!data || !amendments) return <div className="loading">Loading practice settings...</div>;
-  const syncSummary = data.latestSync
-    ? `${data.latestSync.status} ${new Date(data.latestSync.startedAt).toLocaleString('en-AU')}`
-    : 'Never synced';
   return (
     <div className="practice-grid">
       <section className="panel span-wide amendment-admin" aria-labelledby="amendment-admin-title">
@@ -3980,47 +4057,42 @@ function Practice({
           )}
         </div>
       </section>
-      <section className="panel span-wide">
-        <div className="panel-heading">
-          <div>
-            <p className="eyebrow">Read-only master data</p>
-            <h2>FYI clients and jobs</h2>
-          </div>
-          <span className={`sync-badge ${data.latestSync?.status ?? ''}`}>{syncSummary}</span>
-        </div>
-        <p className="muted">
-          {data.clients.filter((item) => item.active).length} active clients ·{' '}
-          {data.jobs.filter((item) => item.active).length} active jobs
-        </p>
-        <div className="admin-actions">
-          <button className="button gold" disabled={busy || !data.fyiConfigured} onClick={sync}>
-            {busy ? 'Working...' : 'Sync FYI now'}
-          </button>
-          <label className="button secondary file-button">
-            Import CSV
-            <input
-              type="file"
-              accept=".csv,text/csv"
-              onChange={(e) => void importCsv(e.target.files?.[0])}
-            />
-          </label>
-        </div>
-        {!data.fyiConfigured && (
-          <div className="message warning">
-            Configure the FYI access credentials to enable API sync. CSV import is available now.
-          </div>
-        )}
-        {data.latestSync?.errorMessage && (
-          <div className="message error">{data.latestSync.errorMessage}</div>
-        )}
-        {message && (
-          <div
-            className={`message ${message.toLowerCase().includes('fail') || message.toLowerCase().includes('unable') ? 'error' : 'success'}`}
-          >
-            {message}
-          </div>
-        )}
-      </section>
+      <PracticeSettings data={data} exceptions={exceptions} csrf={csrf} load={load} />
+    </div>
+  );
+}
+
+export function PracticeSettings({
+  data,
+  exceptions,
+  csrf,
+  load,
+}: {
+  data: Catalog;
+  exceptions: { entry: Entry; reasons: string[] }[];
+  csrf: string;
+  load: () => Promise<void>;
+}) {
+  const [newActivity, setNewActivity] = useState('');
+  async function saveActivity(name: string, active: boolean, id?: string) {
+    await api(
+      '/api/admin/internal-activities',
+      { method: 'POST', body: JSON.stringify({ id, name, active }) },
+      csrf,
+    );
+    setNewActivity('');
+    await load();
+  }
+  async function setDefault(id: string, billable: boolean) {
+    await api(
+      `/api/admin/jobs/${id}/billable-default`,
+      { method: 'PUT', body: JSON.stringify({ billable }) },
+      csrf,
+    );
+    await load();
+  }
+  return (
+    <>
       <section className="panel">
         <div className="panel-heading">
           <div>
@@ -4087,6 +4159,7 @@ function Practice({
             <p className="eyebrow">Per-job defaults</p>
             <h2>Billable settings</h2>
           </div>
+          {data.source === 'xpm' && <span className="muted">Practice Manager catalogue</span>}
         </div>
         <div className="job-settings">
           {data.jobs
@@ -4110,12 +4183,13 @@ function Practice({
             })}
         </div>
       </section>
-    </div>
+    </>
   );
 }
 
 export default function App() {
   const [csrf, setCsrf] = useState('');
+  const [deploymentMode, setDeploymentMode] = useState<'standard' | 'xpm-read-test'>('standard');
   const [user, setUser] = useState<SignedInUser | null>(null);
   const [users, setUsers] = useState<SignedInUser[]>([]);
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
@@ -4153,6 +4227,26 @@ export default function App() {
       .then((result) => {
         setCsrf(result.csrfToken);
         setUser(result.user);
+        setDeploymentMode(result.deploymentMode ?? 'standard');
+        if (
+          result.user.role === 'admin' &&
+          (result.deploymentMode === 'xpm-read-test' ||
+            ['xpm-read', 'xpm-runtime'].includes(
+              new URLSearchParams(window.location.search).get('setup') ?? '',
+            ))
+        )
+          setView('xpm');
+        else if (
+          result.user.canViewGroups &&
+          new URLSearchParams(window.location.search).get('setup') === 'xpm-groups'
+        )
+          setView('groups');
+        else if (
+          result.user.canUsePilot &&
+          (result.user.pilotOnly ||
+            new URLSearchParams(window.location.search).get('setup') === 'xpm-pilot')
+        )
+          setView('pilot');
       })
       .catch((caught) =>
         setError(
@@ -4161,15 +4255,16 @@ export default function App() {
       )
       .finally(() => setSessionLoading(false));
   }, []);
+  const inPilot = view === 'pilot' && user?.canUsePilot === true;
   useEffect(() => {
-    if (user?.role === 'admin')
+    if (!inPilot && user?.role === 'admin' && deploymentMode !== 'xpm-read-test')
       api<{ users: SignedInUser[] }>('/api/users')
         .then((result) => setUsers(result.users))
         .catch(() => undefined);
-  }, [user]);
+  }, [user, deploymentMode, inPilot]);
   useEffect(() => {
-    if (csrf) void refresh();
-  }, [csrf, refresh]);
+    if (!inPilot && csrf && deploymentMode !== 'xpm-read-test') void refresh();
+  }, [csrf, deploymentMode, refresh, inPilot]);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
@@ -4266,18 +4361,30 @@ export default function App() {
         </section>
       </main>
     );
-  const views: View[] = ['dashboard', 'history', 'priorities'];
-  if (user.canManageSchedule) views.push('schedule');
-  if (user.canViewReports) views.push('reports');
-  if (user.canReviewBilling || user.role === 'admin') views.push('billing');
-  if (user.role === 'admin') views.push('projects', 'practice');
+  const setupOnly = deploymentMode === 'xpm-read-test';
+  const views: View[] = setupOnly || user.pilotOnly ? [] : ['dashboard', 'history', 'priorities'];
+  if (!setupOnly) {
+    if (user.canManageSchedule) views.push('schedule');
+    if (user.canViewReports) views.push('reports');
+    if (user.canViewGroups) views.push('groups');
+    if (user.canUsePilot) views.push('pilot');
+    if (user.canReviewBilling || user.role === 'admin') views.push('billing');
+  }
+  if (user.role === 'admin') {
+    views.push('xpm');
+    if (!setupOnly) views.push('practice');
+  }
   const viewLabels: Record<View, string> = {
     dashboard: 'Dashboard',
     history: 'History',
     priorities: 'Priorities',
     schedule: 'Schedule',
     reports: 'Reports',
-    billing: 'Billing review',
+    groups: 'Client groups',
+    pilot: 'Pilot mode',
+    billing:
+      dashboard?.catalog.source === 'xpm' ? 'Previous Projects deliveries' : 'Billing review',
+    xpm: 'Practice Manager',
     projects: 'Xero Projects',
     practice: 'Practice admin',
   };
@@ -4288,7 +4395,7 @@ export default function App() {
           <img src="/brand/va-logo.png" alt="Versatile Accounting" />
           <div>
             <strong>Timekeeper</strong>
-            <span>Australia / Brisbane</span>
+            <span>{setupOnly ? 'Practice Manager connection test' : 'Australia / Brisbane'}</span>
           </div>
         </div>
         <nav aria-label="Main navigation">
@@ -4296,7 +4403,19 @@ export default function App() {
             <button
               key={item}
               className={view === item ? 'selected' : ''}
-              onClick={() => setView(item)}
+              disabled={item === 'pilot' && dialogOpen}
+              onClick={() => {
+                if (item === 'pilot' || view === 'pilot') {
+                  const url = new URL(window.location.href);
+                  if (item !== 'pilot') url.searchParams.delete('pilotSample');
+                  if (item === 'pilot') url.searchParams.set('setup', 'xpm-pilot');
+                  else if (item === 'groups') url.searchParams.set('setup', 'xpm-groups');
+                  else if (item === 'xpm') url.searchParams.set('setup', 'xpm-runtime');
+                  else url.searchParams.delete('setup');
+                  window.history.replaceState(null, '', url);
+                }
+                setView(item);
+              }}
             >
               {viewLabels[item]}
             </button>
@@ -4304,9 +4423,11 @@ export default function App() {
         </nav>
         <div className="header-actions">
           <span className="signed-in-user">{user.displayName}</span>
-          <button className="button primary compact" onClick={openNew}>
-            + Add time
-          </button>
+          {!setupOnly && view !== 'pilot' && (
+            <button className="button primary compact" onClick={openNew}>
+              + Add time
+            </button>
+          )}
           <a className="link-button" href="/cdn-cgi/access/logout">
             Log out
           </a>
@@ -4326,7 +4447,22 @@ export default function App() {
         {amendmentWindow && (view === 'dashboard' || view === 'history') && (
           <AmendmentWindowBanner window={amendmentWindow} onAddTime={openAmendmentNew} />
         )}
-        {loading && !dashboard ? (
+        {view === 'pilot' && user.canUsePilot && !setupOnly ? (
+          <XpmPilot csrf={csrf} isAdmin={user.role === 'admin'} />
+        ) : view === 'groups' && user.canViewGroups && !setupOnly ? (
+          <XpmGroups csrf={csrf} isAdmin={user.role === 'admin'} showPilot={user.canUsePilot} />
+        ) : view === 'xpm' && user.role === 'admin' ? (
+          setupOnly || new URLSearchParams(window.location.search).get('setup') === 'xpm-read' ? (
+            <XpmReadSetup csrf={csrf} />
+          ) : (
+            <XpmRuntimeSetup csrf={csrf} onCatalogueChanged={refresh} />
+          )
+        ) : setupOnly ? (
+          <section className="panel">
+            <h1>Practice Manager connection test</h1>
+            <p>An administrator account is required to set up the Practice Manager connection.</p>
+          </section>
+        ) : loading && !dashboard ? (
           <div className="loading">Loading your time...</div>
         ) : (
           dashboard &&
@@ -4356,7 +4492,19 @@ export default function App() {
               canClose={user.role === 'admin'}
             />
           ) : view === 'billing' ? (
-            <BillingReview csrf={csrf} isAdmin={user.role === 'admin'} />
+            <>
+              {dashboard.catalog.source === 'xpm' && (
+                <p className="message warning">
+                  These are earlier Xero Projects deliveries. Practice Manager time receipts and
+                  their verification status are shown in the Practice Manager tab.
+                </p>
+              )}
+              <BillingReview
+                csrf={csrf}
+                isAdmin={user.role === 'admin'}
+                allowNew={dashboard.catalog.source !== 'xpm'}
+              />
+            </>
           ) : view === 'projects' ? (
             <XeroProjectsSetup csrf={csrf} />
           ) : view === 'priorities' ? (
@@ -4373,8 +4521,20 @@ export default function App() {
             />
           ))
         )}
+        {!setupOnly && view === 'practice' && user.role === 'admin' && (
+          <details className="panel">
+            <summary>Previous Xero Projects integration</summary>
+            <p>
+              Practice Manager setup is in the Practice Manager tab. Use these settings only for the
+              earlier Xero Projects connection and its existing delivery history.
+            </p>
+            <button className="button secondary" onClick={() => setView('projects')}>
+              Open previous Projects settings
+            </button>
+          </details>
+        )}
       </main>
-      {dialogOpen && dashboard && (
+      {!inPilot && dialogOpen && dashboard && (
         <EntryDialog
           entry={editing}
           amendmentWindow={entryAmendmentWindow}

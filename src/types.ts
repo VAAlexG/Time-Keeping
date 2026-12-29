@@ -79,6 +79,9 @@ export interface InternalActivity {
   active: boolean;
 }
 export interface Catalog {
+  source?: 'legacy' | 'xpm';
+  generation?: number;
+  tenantId?: string;
   clients: Client[];
   jobs: Job[];
   internalActivities: InternalActivity[];
@@ -154,11 +157,15 @@ export interface SignedInUser {
   displayName: string;
   role: 'employee' | 'admin';
   canViewReports: boolean;
+  canViewGroups?: boolean;
+  canUsePilot?: boolean;
+  pilotOnly?: boolean;
   canManageSchedule: boolean;
   canReviewBilling: boolean;
 }
 export interface SessionData {
   authenticated: true;
+  deploymentMode?: 'standard' | 'xpm-read-test';
   csrfToken: string;
   user: SignedInUser;
   logoutUrl: string;
@@ -181,25 +188,6 @@ export interface DashboardData {
 }
 export interface HistoryData extends Totals {
   entries: Entry[];
-}
-export interface SyncRun {
-  id: string;
-  source: 'fyi' | 'xero' | 'csv';
-  triggerType: 'scheduled' | 'manual' | 'import';
-  status: 'running' | 'succeeded' | 'failed';
-  clientsCreated: number;
-  clientsUpdated: number;
-  clientsArchived: number;
-  jobsCreated: number;
-  jobsUpdated: number;
-  jobsArchived: number;
-  errorMessage: string | null;
-  startedAt: string;
-  completedAt: string | null;
-}
-export interface PracticeData extends Catalog {
-  latestSync: SyncRun | null;
-  fyiConfigured: boolean;
 }
 export interface FinalizedReportSummary {
   weekStart: string;

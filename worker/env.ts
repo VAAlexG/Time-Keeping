@@ -11,10 +11,6 @@ export interface Env {
   EMAIL_FROM: string;
   WEEKLY_REPORT_RECIPIENT: string;
   REPORT_TEST_RECIPIENT: string;
-  FYI_API_BASE_URL?: string;
-  FYI_ACCESS_ID?: string;
-  FYI_ACCESS_SECRET?: string;
-  FYI_APPLICATION_ID?: string;
   WEEKLY_REPORT_RECIPIENTS?: string;
   XERO_ENABLED?: string;
   XERO_CLIENT_ID?: string;
@@ -22,6 +18,22 @@ export interface Env {
   XERO_REDIRECT_URI?: string;
   XERO_TOKEN_KEY?: string;
   XERO_REVIEWER_EMAILS?: string;
+  XPM_READ_ENABLED?: string;
+  XPM_READ_CLIENT_ID?: string;
+  XPM_READ_CLIENT_SECRET?: string;
+  XPM_READ_REDIRECT_URI?: string;
+  XPM_READ_TOKEN_KEY?: string;
+  XPM_ENABLED?: string;
+  XPM_PILOT_TEAM?: string;
+  XPM_CONSENT_RESET_ENABLED?: string;
+  XPM_CLIENT_ID?: string;
+  XPM_CLIENT_SECRET?: string;
+  XPM_REDIRECT_URI?: string;
+  XPM_TOKEN_KEY?: string;
+  XPM_CATALOGUE_ENABLED?: string;
+  XPM_CATALOGUE_ONLY?: string;
+  XPM_USE_REGISTERED_APP?: string;
+  XPM_TIME_ENABLED?: string;
   RUNNING_TIMER_ALERT_HOURS?: string;
   LONG_ENTRY_ALERT_HOURS?: string;
 }

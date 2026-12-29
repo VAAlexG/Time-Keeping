@@ -1,0 +1,83 @@
+.xpm-link-preview {
+  min-width: 0;
+}
+.xpm-link-preview summary {
+  cursor: pointer;
+  color: var(--growth);
+  font-weight: 600;
+  padding-block: 8px;
+}
+.xpm-link-preview p,
+.xpm-link-selection {
+  font-size: 0.87rem;
+  margin: 12px 0;
+  line-height: 1.5;
+}
+.xpm-report-list {
+  max-height: min(46vh, 420px);
+  overflow: auto;
+  background: #fff;
+  border: 1px solid var(--line);
+}
+.xpm-report-list table {
+  border-collapse: collapse;
+  table-layout: fixed;
+  width: 100%;
+  min-width: 400px;
+  font-size: 0.85rem;
+}
+.xpm-report-list th,
+.xpm-report-list td {
+  padding: 10px 14px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+.xpm-report-list th {
+  position: sticky;
+  top: 0;
+  background: var(--sand);
+}
+.xpm-report-list th:last-child,
+.xpm-report-list td:last-child {
+  width: 65px;
+  min-width: 0;
+  text-align: center;
+}
+.xpm-report-list input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--growth);
+}
+.xpm-link-preview summary:focus-visible,
+.xpm-deferred-list:focus-visible,
+.xpm-report-list:focus-visible {
+  outline: 2px solid var(--deep-gold);
+}
+.xpm-deferred-list {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  max-height: min(40vh, 360px);
+  overflow: auto;
+  background: #fff;
+  border: 1px solid var(--line);
+}
+.xpm-deferred-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px 16px;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  padding: 10px 12px;
+  font-size: 0.86rem;
+}
+.xpm-deferred-list li + li {
+  border-top: 1px solid var(--line);
+}
+.xpm-deferred-list code {
+  color: var(--slate);
+}
+.xpm-catalogue-preview-action .xpm-read-checkbox {
+  margin: 0;
+  cursor: pointer;
+}

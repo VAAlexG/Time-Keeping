@@ -22,5 +22,6 @@ jobs:
       - run: npm run format
       - run: npm run lint
       - run: npm run typecheck
+      - run: npm run test:xpm-test-config
       - run: npm test
       - run: npm run build
