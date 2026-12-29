@@ -144,6 +144,82 @@ const save = (
     ...changes,
   });
 
+describe('Choose new clients for the catalogue', () => {
+  it('starts unchecked, excludes conflicts and jobs and limits each page to 50', () => {
+    const initial = plan([
+      ...Array.from({ length: 51 }, (_, i) => item(i + 1)),
+      item(52, { category: 'conflict' }),
+      item(53, { kind: 'job', parentUuid: uuid(1) }),
+    ]);
+    const html = renderToStaticMarkup(
+      createElement(CatalogueReconciliationSummary, {
+        plan: initial,
+        kind: 'client',
+        busy: false,
+        canSave: true,
+        onSelect: vi.fn(),
+        onBulk: vi.fn(),
+      }),
+    );
+    expect(html).toContain('Choose individual new clients (51)');
+    expect(html).toContain('0 of 51 new clients selected across all pages');
+    expect(html.match(/type="checkbox"/g)).toHaveLength(50);
+    expect(html).not.toContain('checked=""');
+    expect(html).toContain('Add New client 50 (30000000)');
+    expect(html).not.toContain('Add New client 51');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Review selected new clients<\/button>/);
+  });
+
+  it('saves only 40 of 42 new clients while leaving 3 conflicts and 2 new clients undecided', async () => {
+    const initial = plan([
+      ...Array.from({ length: 42 }, (_, i) => item(i + 1)),
+      ...[43, 44, 45].map((n) => item(n, { category: 'conflict' })),
+    ]);
+    const remote = server(initial);
+    const ids = initial.items.slice(1, 41).map((row) => row.xpmUuid);
+    const saved = await save(initial, remote.request, { createClientUuids: ids });
+    expect(remote.mutations).toHaveLength(1);
+    expect(remote.mutations[0]).toMatchObject({ kind: 'client', action: 'create', xpmUuids: ids });
+    expect(saved.plan.counts.client).toMatchObject({ reviewed: 40, new: 2, conflict: 3 });
+    expect(saved.plan.items.filter((row) => !row.decision).map((row) => row.xpmUuid)).toEqual(
+      [1, 42, 43, 44, 45].map((n) => uuid(n)),
+    );
+  });
+
+  it('never widens an invalid or empty selection to the full list', async () => {
+    const initial = plan([
+      item(1),
+      item(2, { category: 'conflict' }),
+      item(3, { kind: 'job', parentUuid: uuid(1) }),
+    ]);
+    const remote = server(initial);
+    for (const ids of [[], [uuid(1), uuid(1)], [uuid(1), uuid(2)], [uuid(3)], [uuid(4)]])
+      await expect(
+        save(initial, remote.request, { createClientUuids: ids }),
+      ).rejects.toBeInstanceOf(XpmApiError);
+    for (const action of ['link', 'link-clients'] as const)
+      await expect(
+        save(initial, remote.request, { action, createClientUuids: [uuid(1)] }),
+      ).rejects.toBeInstanceOf(XpmApiError);
+    expect(remote.calls).not.toHaveBeenCalled();
+  });
+
+  it('keeps the original subset across pages and stops when a remaining record changes', async () => {
+    const initial = plan(Array.from({ length: 203 }, (_, i) => item(i + 1)));
+    const ids = initial.items.slice(1, 202).map((row) => row.xpmUuid);
+    const remote = server(initial, {
+      beforeRead(next) {
+        next.items[201].category = 'conflict';
+      },
+    });
+    await expect(save(initial, remote.request, { createClientUuids: ids })).rejects.toThrow(
+      /different decision/,
+    );
+    expect(remote.mutations).toHaveLength(1);
+    expect(remote.mutations[0].xpmUuids).toEqual(ids.slice(0, 200));
+  });
+});
+
 describe('Link clients for reports', () => {
   const match = (n: number, changes: Partial<ReconciliationItem> = {}) =>
     item(n, {

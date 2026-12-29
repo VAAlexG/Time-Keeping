@@ -149,12 +149,22 @@ export function xpmCatalogueRoutes(options: { fetcher?: typeof fetch; clock?: ()
   });
   app.post('/runs/:id/preview', async (c) => {
     const parsed = z
-      .object({ expectedReviewRevision: revision })
+      .object({
+        expectedReviewRevision: revision,
+        deferredClientUuids: z.array(xpmId).min(1).max(200).optional(),
+      })
       .strict()
       .safeParse(await body(c));
     if (!parsed.success) return c.json({ error: 'Use the current mapping review revision.' }, 400);
     return c.json(
-      await previewCatalogue(c.env, c.get('actor'), c.req.param('id'), parsed.data, clock()),
+      await previewCatalogue(
+        c.env,
+        c.get('actor'),
+        c.req.param('id'),
+        parsed.data,
+        clock(),
+        c.req.url,
+      ),
     );
   });
   app.post('/runs/:id/promote', async (c) => {
@@ -167,7 +177,14 @@ export function xpmCatalogueRoutes(options: { fetcher?: typeof fetch; clock?: ()
       .safeParse(await body(c));
     if (!parsed.success) return c.json({ error: 'Confirm the current promotion preview.' }, 400);
     return c.json(
-      await promoteCatalogue(c.env, c.get('actor'), c.req.param('id'), parsed.data, clock()),
+      await promoteCatalogue(
+        c.env,
+        c.get('actor'),
+        c.req.param('id'),
+        parsed.data,
+        clock(),
+        c.req.url,
+      ),
     );
   });
   return app;

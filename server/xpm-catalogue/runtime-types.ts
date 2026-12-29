@@ -59,6 +59,9 @@ export interface CataloguePreview {
   counts: PromotionCounts;
   unmappedLocalClients: number;
   unmappedLocalJobs: number;
+  /** Present only for an initial, client-only switch with explicit exclusions. */
+  deferredClients?: { xpmUuid: string; name: string }[];
+  visibleClientCount?: number;
   previewHash: string;
   confirmation: string;
   expiresAt: number;

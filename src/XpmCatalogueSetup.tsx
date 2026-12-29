@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   CatalogueKind as Kind,
+  CataloguePreview,
   CatalogueReconciliation,
   ReconciliationItem,
 } from '../server/xpm-catalogue/runtime-types';
 import { xpmRequest, type XpmRuntimeStatus } from './xpm-runtime-api';
+import XpmNewClientSelection from './XpmNewClientSelection';
+import {
+  deferrableClients,
+  requestCataloguePreview,
+  type DeferredClient,
+} from './xpm-catalogue-preview';
 import {
   catalogueReviewSchema,
   eligibleReportClient,
@@ -28,6 +35,7 @@ interface CatalogueStatus {
   connectionRevision: number | null;
   runningLegacySyncs: number;
   canLinkClients?: boolean;
+  canDeferClients?: boolean;
   recentRuns: Run[];
 }
 interface LocalItem {
@@ -41,14 +49,6 @@ interface Page<T> {
   items: T[];
   nextCursor: string | null;
 }
-interface Preview {
-  previewHash: string;
-  confirmation: string;
-  counts: Record<string, number>;
-  unmappedLocalClients: number;
-  unmappedLocalJobs: number;
-  expiresAt: number;
-}
 const pageSize = 50;
 const plural = (kind: Kind) => (kind === 'client' ? 'clients' : 'jobs');
 
@@ -59,13 +59,15 @@ export function CatalogueReconciliationSummary({
   canSave,
   onSelect,
   onBulk,
+  onSelectionChange,
 }: {
   plan: CatalogueReconciliation;
   kind: Kind;
   busy: boolean;
   canSave: boolean;
   onSelect: (kind: Kind, filter: ReconciliationFilter) => void;
-  onBulk: (action: 'link' | 'create') => void;
+  onBulk: (action: 'link' | 'create', createClientUuids?: readonly string[]) => void;
+  onSelectionChange?: () => void;
 }) {
   const clients = plan.counts.client;
   const jobs = plan.counts.job;
@@ -143,6 +145,15 @@ export function CatalogueReconciliationSummary({
         These actions cover all {plural(kind)} in the selected group, including other pages. They
         save decisions for the final catalogue preview.
       </p>
+      {kind === 'client' && clients.new > 0 && (
+        <XpmNewClientSelection
+          key={plan.planHash}
+          plan={plan}
+          disabled={busy || !canSave}
+          onSelect={(ids) => onBulk('create', ids)}
+          onSelectionChange={onSelectionChange}
+        />
+      )}
       {jobs.parent_pending > 0 && (
         <p className="xpm-read-note">
           {jobs.parent_pending} {jobs.parent_pending === 1 ? 'job is' : 'jobs are'} waiting for a
@@ -162,10 +173,12 @@ export function ClientReportLinks({
   plan,
   disabled,
   onLink,
+  onSelectionChange,
 }: {
   plan: CatalogueReconciliation;
   disabled: boolean;
   onLink: (clientUuids: string[]) => void;
+  onSelectionChange?: () => void;
 }) {
   const [excluded, setExcluded] = useState<Set<string>>(() => new Set());
   const [page, setPage] = useState(0);
@@ -194,11 +207,12 @@ export function ClientReportLinks({
               type="button"
               className="link-button"
               disabled={disabled}
-              onClick={() =>
+              onClick={() => {
+                onSelectionChange?.();
                 setExcluded(
                   selected.length ? new Set(eligible.map((row) => row.xpmUuid)) : new Set(),
-                )
-              }
+                );
+              }}
             >
               {selected.length ? 'Clear all selections' : 'Select all matches'}
             </button>
@@ -239,6 +253,7 @@ export function ClientReportLinks({
                           const next = new Set(excluded);
                           if (event.target.checked) next.delete(row.xpmUuid);
                           else next.add(row.xpmUuid);
+                          onSelectionChange?.();
                           setExcluded(next);
                         }}
                       />
@@ -297,6 +312,120 @@ export function ClientReportLinks({
   );
 }
 
+function DeferredClientList({ clients }: { clients: DeferredClient[] }) {
+  return (
+    <ul className="xpm-deferred-list" aria-label="Clients left for later review" tabIndex={0}>
+      {clients.map((client) => (
+        <li key={client.xpmUuid}>
+          <strong>{client.name}</strong>
+          <code>{client.xpmUuid}</code>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function CataloguePreviewAction({
+  remaining,
+  reviewed,
+  complete,
+  disabled,
+  deferRemaining,
+  onChange,
+  onPreview,
+}: {
+  remaining: DeferredClient[];
+  reviewed: number;
+  complete: boolean;
+  disabled: boolean;
+  deferRemaining: boolean;
+  onChange: (checked: boolean) => void;
+  onPreview: () => void;
+}) {
+  const count = remaining.length;
+  return (
+    <div className="xpm-catalogue-preview-action">
+      {count > 0 && (
+        <section className="xpm-read-practice" aria-label="Review remaining clients">
+          <strong>
+            Leave {count} {count === 1 ? 'client' : 'clients'} for later review?
+          </strong>
+          <p>
+            These are all the unresolved clients across every page. You can finish the review now or
+            switch with only the {reviewed} approved {reviewed === 1 ? 'client' : 'clients'} and
+            zero jobs.
+          </p>
+          <DeferredClientList clients={remaining} />
+          <label className="xpm-read-checkbox">
+            <input
+              type="checkbox"
+              checked={deferRemaining}
+              disabled={disabled}
+              onChange={(event) => onChange(event.target.checked)}
+            />
+            Leave {count === 1 ? 'this client' : `these ${count} clients`} unresolved and out of new
+            time entries.
+          </label>
+        </section>
+      )}
+      <button
+        className="button primary"
+        disabled={disabled || !reviewed || (!complete && !(count && deferRemaining))}
+        onClick={onPreview}
+      >
+        Preview the catalogue switch
+      </button>
+      {!complete && !count && (
+        <p className="muted">
+          Complete the remaining decisions to see the final reconciliation and switch preview.
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function CataloguePreviewSummary({ preview }: { preview: CataloguePreview }) {
+  const held = preview.deferredClients;
+  return (
+    <>
+      <h4>Confirm the reviewed catalogue</h4>
+      {held && held.length > 0 && (
+        <section className="xpm-read-practice" aria-label="Catalogue switch preview">
+          <strong>
+            Available for new time entries · {preview.visibleClientCount}{' '}
+            {preview.visibleClientCount === 1 ? 'client' : 'clients'} · 0 jobs
+          </strong>
+          <p>
+            {held.length} {held.length === 1 ? 'client stays' : 'clients stay'} unresolved.
+            Timekeeper will skip these records. Fetch a fresh catalogue to review them later.
+          </p>
+          <DeferredClientList clients={held} />
+          <p>
+            Timekeeper will hide {preview.unmappedLocalClients} unmatched local clients and{' '}
+            {preview.unmappedLocalJobs} existing jobs from new time entries. Existing records,
+            timesheets and history are preserved. Nothing is sent to Xero.
+          </p>
+        </section>
+      )}
+      <p>
+        {Object.entries(preview.counts)
+          .map(([name, count]) => `${name.replace(/([A-Z])/g, ' $1')}: ${count}`)
+          .join(' · ')}
+      </p>
+      {!held?.length && (
+        <p>
+          {preview.unmappedLocalClients} existing clients and {preview.unmappedLocalJobs} existing
+          jobs have no mapping in this snapshot. Their records remain unchanged.
+        </p>
+      )}
+      <p>
+        Switching to Practice Manager prevents further imports from the previous catalogue.
+        {held?.length ? ' There is no one-click undo.' : ' This action does not send time to Xero.'}
+      </p>
+    </>
+  );
+}
+
 export default function XpmCatalogueSetup({
   csrf,
   runtime,
@@ -318,7 +447,8 @@ export default function XpmCatalogueSetup({
   const [search, setSearch] = useState('');
   const [localQuery, setLocalQuery] = useState('');
   const [localId, setLocalId] = useState('');
-  const [preview, setPreview] = useState<Preview | null>(null);
+  const [preview, setPreview] = useState<CataloguePreview | null>(null);
+  const [deferRemaining, setDeferRemaining] = useState(false);
   const [confirmation, setConfirmation] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
@@ -329,9 +459,14 @@ export default function XpmCatalogueSetup({
   const viewRevision = useRef(0);
   const statusRevision = useRef(0);
   const connection = runtime?.connection;
-  const contextKey = `${csrf}:${runtime?.enabled}:${connection?.tenantId}:${connection?.revision}:${connection?.connected}:${connection?.reconnectRequired}`;
+  const contextKey = `${csrf}:${runtime?.enabled}:${runtime?.readOnly}:${connection?.tenantId}:${connection?.revision}:${connection?.connected}:${connection?.reconnectRequired}`;
   const latestContext = useRef(contextKey);
   latestContext.current = contextKey;
+  function resetPreview(defer = false) {
+    setDeferRemaining(defer);
+    setPreview(null);
+    setConfirmation('');
+  }
   useEffect(() => {
     mounted.current = true;
     const revisions = { view: viewRevision, status: statusRevision };
@@ -344,7 +479,7 @@ export default function XpmCatalogueSetup({
   useEffect(() => {
     viewRevision.current++;
     setPlan(null);
-    setPreview(null);
+    resetPreview();
     setSelected(null);
   }, [contextKey]);
   const refresh = useCallback(async () => {
@@ -373,7 +508,7 @@ export default function XpmCatalogueSetup({
           error instanceof Error ? error.message : 'The catalogue action could not be completed.',
         );
         setPlan(null);
-        setPreview(null);
+        resetPreview();
         setSelected(null);
       }
     } finally {
@@ -385,6 +520,7 @@ export default function XpmCatalogueSetup({
     }
   }
   async function loadRun(id: string, nextKind = kind) {
+    resetPreview();
     const revision = ++viewRevision.current;
     const context = latestContext.current;
     const parsed = catalogueReviewSchema.safeParse(
@@ -400,8 +536,6 @@ export default function XpmCatalogueSetup({
     setPlan(null);
     setSelected(null);
     setLocalId('');
-    setPreview(null);
-    setConfirmation('');
     setPageIndex(0);
     if (!['staged', 'reviewed'].includes(current.state)) return;
     const result = await readReconciliation(csrf, id);
@@ -452,6 +586,7 @@ export default function XpmCatalogueSetup({
     setLocalQuery(text);
   }
   async function reviewItem(item: ReconciliationItem) {
+    resetPreview();
     setSelected(item);
     setSearch(item.data.name);
     setLocal({ items: [], nextCursor: null });
@@ -488,6 +623,7 @@ export default function XpmCatalogueSetup({
     setNotice('Mapping decision saved. The updated review is ready.');
   }
   function selectGroup(nextKind: Kind, nextFilter: ReconciliationFilter) {
+    resetPreview();
     setKind(nextKind);
     setFilter(nextFilter);
     setTableSearch('');
@@ -500,8 +636,7 @@ export default function XpmCatalogueSetup({
     const context = latestContext.current;
     void act(async () => {
       setSelected(null);
-      setPreview(null);
-      setConfirmation('');
+      resetPreview();
       const result = await saveReconciliationGroup({
         initialPlan: plan,
         kind: 'client',
@@ -522,24 +657,26 @@ export default function XpmCatalogueSetup({
       );
     });
   }
-  function approveGroup(action: 'link' | 'create') {
+  function approveGroup(action: 'link' | 'create', createClientUuids?: readonly string[]) {
     if (!plan || !run) return;
-    const count = plan.counts[kind][action === 'link' ? 'suggested' : 'new'];
+    const count =
+      createClientUuids?.length ?? plan.counts[kind][action === 'link' ? 'suggested' : 'new'];
     if (!count) return;
     const question =
       action === 'link'
         ? `Approve all ${count} suggested ${kind} matches in this saved review? These decisions will be included in the final catalogue preview.`
         : `Confirm all ${count} new ${plural(kind)} in this saved review? Timekeeper will save the creation decisions for the final catalogue preview.`;
-    if (!window.confirm(question)) return;
+    if (!createClientUuids && !window.confirm(question)) return;
     const revision = viewRevision.current;
     const context = latestContext.current;
     void act(async () => {
       setSelected(null);
-      setPreview(null);
+      resetPreview();
       const result = await saveReconciliationGroup({
         initialPlan: plan,
         kind,
         action,
+        createClientUuids,
         csrf,
         isCurrent: () =>
           mounted.current && revision === viewRevision.current && context === latestContext.current,
@@ -600,6 +737,34 @@ export default function XpmCatalogueSetup({
     run?.state === 'staged' &&
     latestSaved?.id === run.id &&
     status.connectionRevision === run.connectionRevision;
+  const remaining =
+    canSave &&
+    run &&
+    plan &&
+    status?.canDeferClients === true &&
+    runtime?.readOnly === true &&
+    status.source === 'legacy' &&
+    status.runningLegacySyncs === 0 &&
+    status.generation === 0 &&
+    status.localRevision === plan.localRevision &&
+    status.connectionRevision === run.connectionRevision &&
+    latestSaved?.id === run.id
+      ? deferrableClients(run, plan)
+      : [];
+  const complete = run && reviewCount === run.clientCount + run.jobCount;
+  const partial = remaining.length > 0 && deferRemaining;
+  function previewSwitch() {
+    if (!run || !plan || !canSave || (!complete && !partial)) return;
+    const revision = viewRevision.current;
+    const context = latestContext.current;
+    void act(async () => {
+      resetPreview(partial);
+      setSelected(null);
+      const result = await requestCataloguePreview({ run, plan, csrf, deferRemaining: partial });
+      if (mounted.current && revision === viewRevision.current && context === latestContext.current)
+        setPreview(result);
+    });
+  }
   const selectedParent = selected && plan ? parentDecision(plan, selected) : null;
   const canMapSelected = Boolean(
     canSave &&
@@ -759,6 +924,7 @@ export default function XpmCatalogueSetup({
                   plan={plan}
                   disabled={busy || !canSave || !!status?.runningLegacySyncs}
                   onLink={linkForReports}
+                  onSelectionChange={resetPreview}
                 />
               )}
               <CatalogueReconciliationSummary
@@ -768,6 +934,7 @@ export default function XpmCatalogueSetup({
                 canSave={canSave}
                 onSelect={selectGroup}
                 onBulk={approveGroup}
+                onSelectionChange={resetPreview}
               />
               <div className="xpm-catalogue-filters">
                 <label>
@@ -1053,55 +1220,20 @@ export default function XpmCatalogueSetup({
                   )}
                 </div>
               )}
-              <div className="xpm-catalogue-preview-action">
-                <button
-                  className="button primary"
-                  disabled={
-                    busy ||
-                    !canSave ||
-                    reviewCount !== run.clientCount + run.jobCount ||
-                    !run.clientCount
-                  }
-                  onClick={() =>
-                    void act(async () => {
-                      setPreview(
-                        await xpmRequest<Preview>(
-                          `/api/xpm-catalogue/runs/${run.id}/preview`,
-                          csrf,
-                          { expectedReviewRevision: run.reviewRevision },
-                        ),
-                      );
-                      setConfirmation('');
-                    })
-                  }
-                >
-                  Preview the catalogue switch
-                </button>
-                {reviewCount !== run.clientCount + run.jobCount && (
-                  <p className="muted">
-                    Complete the remaining decisions to see the final reconciliation and switch
-                    preview.
-                  </p>
-                )}
-              </div>
+              <CataloguePreviewAction
+                remaining={remaining}
+                reviewed={reviewCount}
+                complete={!!complete}
+                disabled={busy || !canSave || !run.clientCount}
+                deferRemaining={partial}
+                onChange={resetPreview}
+                onPreview={previewSwitch}
+              />
             </>
           )}
-          {preview && (
+          {preview && (preview.deferredClients?.length ? partial : complete) && (
             <div className="panel">
-              <h4>Confirm the reviewed catalogue</h4>
-              <p>
-                {Object.entries(preview.counts)
-                  .map(([name, count]) => `${name.replace(/([A-Z])/g, ' $1')}: ${count}`)
-                  .join(' · ')}
-              </p>
-              <p>
-                {preview.unmappedLocalClients} existing clients and {preview.unmappedLocalJobs}{' '}
-                existing jobs have no mapping in this snapshot; they remain unchanged.
-              </p>
-              <p>
-                Switching to Practice Manager prevents further imports from the previous catalogue.
-                This action does not send time to Xero.
-              </p>
+              <CataloguePreviewSummary preview={preview} />
               <label>
                 Type <strong>{preview.confirmation}</strong> to confirm
                 <input
@@ -1125,7 +1257,7 @@ export default function XpmCatalogueSetup({
                       previewHash: preview.previewHash,
                       confirmation,
                     });
-                    setPreview(null);
+                    resetPreview();
                     await loadRun(run.id);
                     await refresh();
                     await onChanged();

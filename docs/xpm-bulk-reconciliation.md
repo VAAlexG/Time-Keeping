@@ -6,12 +6,20 @@ The catalogue setup screen can review an existing staged Practice Manager catalo
 
 1. Open the Practice Manager setup screen and resume the staged catalogue. Fetch a new catalogue only when no usable stage exists or the stage has expired.
 2. Review clients first. Inspect the suggested matches and approve the ones that are correct. The bulk action applies to the displayed category across the complete staged catalogue, including records beyond the first page.
-3. Review the new-client category and confirm creation for genuinely new records. Ambiguous records stay in the manual-review category.
+3. Open **Choose individual new clients** to approve a subset. Check the client names and references, then choose **Review selected new clients**. The selection starts empty and covers all pages. Confirm only the selected clients. The separate **Create all new clients** action covers the whole category.
 4. Review jobs once their client decisions are saved. Job suggestions are restricted to the selected local client. Confirm suggested matches and new jobs in their separate groups.
-5. Resolve the remaining conflicts using the existing record search and explicit mapping controls. Previously saved decisions and established XPM identities remain visible.
+5. Resolve remaining conflicts using record search and explicit mapping controls. For an initial client-only switch, the option below can leave undecided clients for a future review.
 6. Generate the final catalogue-switch preview. Check the linked/created counts and the existing Timekeeper-only records that will be retained. Type the displayed confirmation only when that preview is correct.
 
 Bulk approval saves review decisions. Local client/job creation and updates happen only when the administrator applies the final preview. Existing time entries and their client/job IDs remain intact, and the source switch does not submit time to Xero.
+
+## Start with approved clients and no current jobs
+
+On the live site, an administrator can leave 1–200 clients undecided when switching from the original catalogue for the first time. Use the latest saved review, with the read-only connection active, time delivery paused, no current XPM jobs, and all established links retained. At least one client must have an approved decision. A stale or changed decision needs fresh review.
+
+Check the full list under **Leave … for later review** and tick the box only if every listed client should stay out of new entries. Preview the switch. Check the available client count, zero jobs, the names and references of the clients left out, and the unmatched local counts. Enter the confirmation shown for this preview. There is no one-click undo.
+
+The switch keeps existing time entries, unmatched clients and previous jobs for history. Staff can select an available client directly or filter by group and leave the job blank. The clients left out receive no link or creation decision. Once the practice has updated them or created new jobs in XPM, fetch a fresh catalogue, review the new snapshot and preview it before applying changes. Refresh the group directory separately if memberships changed.
 
 ## Matching rules
 
@@ -31,6 +39,6 @@ Bulk-created proposals also retain their analysis provenance. Changes to the loc
 
 ## Deployment
 
-This is an application code update on top of the deployed catalogue-coverage fix `78edb0b`. It needs no D1 migration, reconnection, consent reset or replacement of the staged catalogue. Keep the existing deployment profile, selected practice and independent time-delivery controls. Verify the new review screen on the isolated test Worker before promoting a catalogue or planning a production rollout.
+This update needs no additional migration, reconnection, consent reset or replacement of a valid staged catalogue. Regenerate any unapplied preview issued by an older version. Keep the existing deployment profile, selected practice and independent time-delivery controls. The initial client-only exception is limited to the live read-only configuration and covered by local database tests with synthetic clients.
 
 For the underlying staging, identity and promotion contract, see [the catalogue runtime guide](xpm-catalogue-runtime.md).

@@ -190,6 +190,7 @@ export async function saveReconciliationGroup({
   kind,
   action,
   reportClientUuids,
+  createClientUuids,
   csrf,
   request = xpmRequest,
   isCurrent = () => true,
@@ -200,6 +201,7 @@ export async function saveReconciliationGroup({
   kind: CatalogueKind;
   action: 'link' | 'create' | 'link-clients';
   reportClientUuids?: readonly string[];
+  createClientUuids?: readonly string[];
   csrf: string;
   request?: typeof xpmRequest;
   isCurrent?: () => boolean;
@@ -208,7 +210,17 @@ export async function saveReconciliationGroup({
 }) {
   let plan = parseReconciliation(initialPlan);
   const reporting = action === 'link-clients';
-  const requested = new Set(reportClientUuids);
+  const selected = createClientUuids !== undefined;
+  const requested = new Set(selected ? createClientUuids : reportClientUuids);
+  if (
+    (reportClientUuids !== undefined && !reporting) ||
+    (selected &&
+      (action !== 'create' ||
+        kind !== 'client' ||
+        !requested.size ||
+        requested.size !== createClientUuids.length))
+  )
+    changed('Choose the new clients again from the current review.');
   if (
     reporting &&
     (kind !== 'client' || !requested.size || requested.size !== reportClientUuids?.length)
@@ -219,13 +231,17 @@ export async function saveReconciliationGroup({
     .filter((row) =>
       reporting
         ? requested.has(row.xpmUuid) && eligibleReportClient(row)
-        : row.kind === kind && row.category === chosenCategory,
+        : row.kind === kind &&
+          row.category === chosenCategory &&
+          (!selected || requested.has(row.xpmUuid)),
     )
     .map((row) => ({
       xpmUuid: row.xpmUuid,
       localId: row.match?.id ?? null,
       reservedId: row.decision?.localId ?? null,
     }));
+  if (selected && chosen.length !== requested.size)
+    changed('Some selected clients are no longer new. Refresh the review.');
   if (
     reporting &&
     (chosen.length !== requested.size ||

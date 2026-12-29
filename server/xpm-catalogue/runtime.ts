@@ -5,6 +5,7 @@ import { sha256 } from '../xero/crypto';
 import { fetchXpmCatalogue } from './catalogue';
 import { catalogueSource } from './source';
 import { BULK_CREATE_REVIEW, bulkCreateFingerprint } from './reconciliation-review';
+import { deferredPlan, readOnlyGrant, type DeferredPlan } from './deferred';
 import type {
   CatalogueEnv,
   CatalogueKind,
@@ -133,6 +134,15 @@ export async function editableCatalogueRun(
   return run;
 }
 
+function storedPreview(run: CatalogueRun): CataloguePreview | null {
+  if (!run.preview_json) return null;
+  try {
+    return JSON.parse(run.preview_json) as CataloguePreview;
+  } catch {
+    return null;
+  }
+}
+
 async function summary(db: D1Database, run: CatalogueRun) {
   const count = await db
     .prepare('SELECT COUNT(*) AS n FROM xpm_catalogue_decisions WHERE run_id=?')
@@ -150,7 +160,7 @@ async function summary(db: D1Database, run: CatalogueRun) {
     resolvedCount: count?.n ?? 0,
     startedAt: run.started_at,
     completedAt: run.completed_at,
-    preview: run.preview_json ? (JSON.parse(run.preview_json) as CataloguePreview) : null,
+    preview: storedPreview(run),
   };
 }
 
@@ -170,6 +180,23 @@ export function reportLinksEnabled(env: CatalogueEnv, url?: string) {
   );
 }
 
+function deferralsEnabled(env: CatalogueEnv, url?: string) {
+  return (
+    reportLinksEnabled(env, url) &&
+    env.XPM_CATALOGUE_ONLY === 'true' &&
+    env.XPM_CONSENT_RESET_ENABLED !== 'true'
+  );
+}
+
+function requireDeferrals(env: CatalogueEnv, url?: string) {
+  if (!deferralsEnabled(env, url))
+    problem(
+      'CATALOGUE_DEFERRAL_DISABLED',
+      'Holding clients requires the live read-only connection.',
+      403,
+    );
+}
+
 export async function catalogueStatus(env: CatalogueEnv, actor: XpmActor, url?: string) {
   requireAdmin(actor);
   const state = await catalogueSource(env.DB);
@@ -182,14 +209,26 @@ export async function catalogueStatus(env: CatalogueEnv, actor: XpmActor, url?: 
       n: number;
     }>(),
   ]);
+  const canLinkClients =
+    reportLinksEnabled(env, url) &&
+    state.source === 'legacy' &&
+    current?.connected === 1 &&
+    current.reconnect_required === 0 &&
+    legacy?.n === 0;
+  const canDeferClients =
+    canLinkClients &&
+    deferralsEnabled(env, url) &&
+    state.generation === 0 &&
+    state.active_run_id === null &&
+    state.tenant_id === null &&
+    state.promotion_run_id === null &&
+    state.collection_run_id === null &&
+    readOnlyGrant(current.scopes_json) &&
+    !!(await env.DB.prepare('SELECT 1 FROM xpm_time_control WHERE id=1 AND paused=1').first());
   return {
     enabled: env.XPM_ENABLED === 'true' && env.XPM_CATALOGUE_ENABLED === 'true',
-    canLinkClients:
-      reportLinksEnabled(env, url) &&
-      state.source === 'legacy' &&
-      current?.connected === 1 &&
-      current.reconnect_required === 0 &&
-      legacy?.n === 0,
+    canLinkClients,
+    ...(canDeferClients ? { canDeferClients: true } : {}),
     source: state.source,
     tenantId: state.tenant_id,
     generation: state.generation,
@@ -760,7 +799,7 @@ export async function commitReportLinks(
   return summary(db, await loadRun(db, run.id));
 }
 
-async function validatedPlan(db: D1Database, run: CatalogueRun) {
+async function validatedPlan(db: D1Database, run: CatalogueRun, held?: DeferredPlan) {
   const inventory = await db
     .prepare(
       `SELECT
@@ -782,7 +821,7 @@ async function validatedPlan(db: D1Database, run: CatalogueRun) {
     !inventory ||
     inventory.clients !== run.client_count ||
     inventory.jobs !== run.job_count ||
-    inventory.decisions !== run.client_count + run.job_count
+    inventory.decisions !== (held?.preview.visibleClientCount ?? run.client_count) + run.job_count
   )
     problem(
       'CATALOGUE_UNRESOLVED',
@@ -898,8 +937,14 @@ async function validatedPlan(db: D1Database, run: CatalogueRun) {
   };
 }
 
-function reviewDigest(run: CatalogueRun, localRevision: number, decisions: unknown) {
-  return sha256(
+async function buildPreview(
+  run: CatalogueRun,
+  localRevision: number,
+  plan: Awaited<ReturnType<typeof validatedPlan>>,
+  issuedAt: number,
+  held?: DeferredPlan,
+): Promise<CataloguePreview> {
+  const hash = await sha256(
     JSON.stringify({
       runId: run.id,
       tenantId: run.tenant_id,
@@ -909,38 +954,49 @@ function reviewDigest(run: CatalogueRun, localRevision: number, decisions: unkno
       generation: run.base_generation,
       localRevision,
       reviewRevision: run.review_revision,
-      decisions,
+      decisions: plan.decisions,
+      issuedAt,
+      ...held?.preview,
     }),
   );
+  const hold = held ? ` HOLD ${held.preview.deferredClients.length}` : '';
+  return {
+    runId: run.id,
+    tenantId: run.tenant_id,
+    generation: run.base_generation,
+    localRevision,
+    reviewRevision: run.review_revision,
+    counts: plan.counts,
+    unmappedLocalClients: plan.unmappedLocalClients,
+    unmappedLocalJobs: plan.unmappedLocalJobs,
+    ...held?.preview,
+    previewHash: hash,
+    confirmation: `PROMOTE XPM ${run.tenant_id}${hold} ${hash.slice(0, 12).toUpperCase()}`,
+    expiresAt: Math.min(issuedAt + PREVIEW_AGE, run.completed_at! + SNAPSHOT_AGE),
+  };
 }
 
 export async function previewCatalogue(
   env: CatalogueEnv,
   actor: XpmActor,
   id: string,
-  input: { expectedReviewRevision: number },
+  input: { expectedReviewRevision: number; deferredClientUuids?: string[] },
   now = Date.now(),
+  url?: string,
 ): Promise<CataloguePreview> {
   const run = await editableCatalogueRun(env, actor, id, now);
   id = run.id;
   if (integer(input.expectedReviewRevision) !== run.review_revision)
     problem('CATALOGUE_REVIEW_CHANGED', 'Refresh the current mapping review.');
+  let held: DeferredPlan | undefined;
+  if (input.deferredClientUuids !== undefined) {
+    requireDeferrals(env, url);
+    held = await deferredPlan(env, run, input.deferredClientUuids, now);
+  }
   const state = await catalogueSource(env.DB),
-    plan = await validatedPlan(env.DB, run);
-  const hash = await reviewDigest(run, state.local_revision, plan.decisions);
-  const preview: CataloguePreview = {
-    runId: id,
-    tenantId: run.tenant_id,
-    generation: run.base_generation,
-    localRevision: state.local_revision,
-    reviewRevision: run.review_revision,
-    counts: plan.counts,
-    unmappedLocalClients: plan.unmappedLocalClients,
-    unmappedLocalJobs: plan.unmappedLocalJobs,
-    previewHash: hash,
-    confirmation: `PROMOTE XPM ${run.tenant_id} ${hash.slice(0, 12).toUpperCase()}`,
-    expiresAt: Math.min(now + PREVIEW_AGE, run.completed_at! + SNAPSHOT_AGE),
-  };
+    plan = await validatedPlan(env.DB, run, held);
+  const preview = await buildPreview(run, state.local_revision, plan, now, held);
+  const hash = preview.previewHash;
   const selected = fence(run);
   await atomic(env.DB, [
     guard(
@@ -950,10 +1006,18 @@ export async function previewCatalogue(
       AND EXISTS(SELECT 1 FROM xpm_catalogue_runs WHERE id=? AND review_revision=? AND state IN ('staged','reviewed'))`,
       [...selected.values, state.local_revision, id, run.review_revision],
     ),
+    ...(held ? [guard(env.DB, held.sql, held.values)] : []),
     env.DB.prepare(
       `UPDATE xpm_catalogue_runs SET state='reviewed',preview_hash=?,preview_local_revision=?,preview_json=?,reviewed_by=?,reviewed_at=? WHERE id=?`,
     ).bind(hash, state.local_revision, JSON.stringify(preview), actor.id, now, id),
-    event(env.DB, actor, run, 'promotion_previewed', { previewHash: hash, ...plan.counts }, now),
+    event(
+      env.DB,
+      actor,
+      run,
+      'promotion_previewed',
+      { previewHash: hash, ...plan.counts, ...held?.audit },
+      now,
+    ),
   ]);
   return preview;
 }
@@ -964,6 +1028,7 @@ export async function promoteCatalogue(
   id: string,
   input: { previewHash: string; confirmation: string },
   now = Date.now(),
+  url?: string,
 ) {
   enabled(env, actor);
   let run = await loadRun(env.DB, id);
@@ -974,7 +1039,7 @@ export async function promoteCatalogue(
     typeof input.confirmation !== 'string'
   )
     problem('CATALOGUE_INPUT', 'Confirm the exact server-generated promotion preview.', 400);
-  const preview = run.preview_json ? (JSON.parse(run.preview_json) as CataloguePreview) : null;
+  const preview = storedPreview(run);
   if (
     !preview ||
     input.previewHash !== run.preview_hash ||
@@ -985,6 +1050,7 @@ export async function promoteCatalogue(
       'CATALOGUE_REVIEW_CHANGED',
       'Confirm the current promotion preview before applying it.',
     );
+  if (preview.deferredClients !== undefined) requireDeferrals(env, url);
   if (run.state === 'applied')
     return {
       runId: id,
@@ -994,18 +1060,34 @@ export async function promoteCatalogue(
       alreadyApplied: true,
     };
   run = await editableCatalogueRun(env, actor, id, now);
-  if (run.state !== 'reviewed' || preview.expiresAt <= now)
+  if (run.state !== 'reviewed' || run.reviewed_at === null || preview.expiresAt <= now)
     problem('CATALOGUE_EXPIRED', 'Generate a fresh promotion preview.');
+  let held: DeferredPlan | undefined;
+  if (preview.deferredClients !== undefined) {
+    if (!Array.isArray(preview.deferredClients))
+      problem('CATALOGUE_REVIEW_CHANGED', 'Generate a fresh promotion preview.');
+    held = await deferredPlan(
+      env,
+      run,
+      preview.deferredClients.map((item) => item?.xpmUuid),
+      now,
+    );
+  }
   const state = await catalogueSource(env.DB),
-    plan = await validatedPlan(env.DB, run);
+    plan = await validatedPlan(env.DB, run, held);
+  const expected = await buildPreview(run, state.local_revision, plan, run.reviewed_at, held);
   if (
     state.local_revision !== preview.localRevision ||
-    (await reviewDigest(run, state.local_revision, plan.decisions)) !== input.previewHash
+    run.preview_local_revision !== preview.localRevision ||
+    run.preview_hash !== input.previewHash ||
+    expected.previewHash !== input.previewHash ||
+    JSON.stringify(expected) !== run.preview_json
   )
     problem(
       'CATALOGUE_REVIEW_CHANGED',
       'Local catalogue records or reviewed mappings changed. Generate a new preview.',
     );
+  const visibleClients = held?.preview.visibleClientCount ?? run.client_count;
   const selected = fence(run),
     generation = run.base_generation + 1;
   const itemJoin = `FROM xpm_catalogue_items i JOIN xpm_catalogue_decisions d USING(run_id,kind,xpm_uuid)`;
@@ -1015,7 +1097,7 @@ export async function promoteCatalogue(
       `${selected.sql} AND ${NO_LEGACY_RUN} AND ${NO_UNRESOLVED_PROJECTS}
       AND EXISTS(SELECT 1 FROM xpm_catalogue_control WHERE id=1 AND local_revision=? AND promotion_run_id IS NULL)
       AND EXISTS(SELECT 1 FROM xpm_catalogue_runs WHERE id=? AND state='reviewed' AND preview_hash=? AND review_revision=?
-        AND completed_at>? AND reviewed_at>?)
+        AND completed_at>? AND reviewed_at>? AND preview_json=? AND preview_local_revision=?)
       AND (SELECT COUNT(*) FROM xpm_catalogue_items WHERE run_id=?)=?
       AND (SELECT COUNT(*) FROM xpm_catalogue_decisions WHERE run_id=?)=?`,
       [
@@ -1026,12 +1108,15 @@ export async function promoteCatalogue(
         run.review_revision,
         now - SNAPSHOT_AGE,
         now - PREVIEW_AGE,
+        run.preview_json,
+        preview.localRevision,
         id,
         run.client_count + run.job_count,
         id,
-        run.client_count + run.job_count,
+        visibleClients + run.job_count,
       ],
     ),
+    ...(held ? [guard(env.DB, held.sql, held.values)] : []),
     env.DB.prepare('UPDATE xpm_catalogue_control SET promotion_run_id=? WHERE id=1').bind(id),
     env.DB.prepare(
       `INSERT INTO clients(id,external_id,source,name,client_code,export_code,manager_name,partner_name,active,created_at,updated_at,synced_at)
@@ -1078,7 +1163,7 @@ export async function promoteCatalogue(
       actor,
       run,
       'catalogue_promoted',
-      { generation, previewHash: input.previewHash, ...plan.counts },
+      { generation, previewHash: input.previewHash, ...plan.counts, ...held?.audit },
       now,
     ),
     guard(
@@ -1086,8 +1171,23 @@ export async function promoteCatalogue(
       `EXISTS(SELECT 1 FROM xpm_catalogue_control WHERE id=1 AND source='xpm' AND tenant_id=? AND generation=? AND active_run_id=? AND promotion_run_id IS NULL)
       AND (SELECT COUNT(*) FROM xpm_catalogue_client_links WHERE last_seen_run_id=?)=?
       AND (SELECT COUNT(*) FROM xpm_catalogue_job_links WHERE last_seen_run_id=?)=?`,
-      [run.tenant_id, generation, id, id, run.client_count, id, run.job_count],
+      [run.tenant_id, generation, id, id, visibleClients, id, run.job_count],
     ),
+    // Some report links may already name this run. Check the actual approved identities
+    // and active clients as well as the total before committing the first partial switch.
+    ...(held
+      ? [
+          guard(
+            env.DB,
+            `(SELECT COUNT(*) FROM xpm_catalogue_client_links l
+              JOIN xpm_catalogue_decisions d ON d.run_id=l.last_seen_run_id AND d.kind='client'
+                AND d.xpm_uuid=l.client_uuid AND d.local_id=l.client_id
+              JOIN clients c ON c.id=l.client_id AND c.active=1
+              WHERE l.tenant_id=? AND l.last_seen_run_id=?)=?`,
+            [run.tenant_id, id, visibleClients],
+          ),
+        ]
+      : []),
   ]);
   return {
     runId: id,
